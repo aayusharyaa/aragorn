@@ -221,3 +221,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ARAGORN: C++/CMake/Kokkos build artifacts, scientific data, caches, & local notes
+_skbuild/
+cmake-build-*/
+*.o
+*.a
+*.dylib
+*.h5
+*.hdf5
+*.xdmf
+jax_cache/
+.DS_Store
+local_notes/

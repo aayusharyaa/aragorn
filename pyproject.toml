@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aragorn"
+version = "0.1.0.dev0"
+description = "Astrophysical Radiative transfer for Arbitrary Geometries with Opacities and Radioactivity in NLTE"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Aayush Arya" }]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "jax>=0.4.28",
+    "equinox>=0.11",
+    "h5py>=3.10",
+    "astropy>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+viz = ["matplotlib>=3.8"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
