@@ -6,7 +6,7 @@ ARAGORN is a modular, hardware-portable, GPU-accelerated NLTE radiative transfer
 
 ## Design Choices
 
-- Most of ARAGORN will do deterministic ray tracing, which turns out to be computationally cheaper and eliminates Monte Carlo noise in 1D and 2D. The gamma-ray transport is deliberately kept Monte Carlo.
+- Most of ARAGORN will do deterministic ray tracing, which turns out to be computationally cheaper in 1D and 2D and eliminates Monte Carlo noise. The gamma-ray transport is deliberately kept Monte Carlo.
 - GPU-parallelized using JAX, with the Monte Carlo gamma-ray transport written in C++20/Kokkos. This keeps the simplicity of Python (understood by most astronomers), and gives the hardware portability I wanted to preserve. Because XLA handles the backend translation, the same ARAGORN code can then run on LUMI (AMD GPUs) and DeiC Interactive HPC (Nvidia).
 - Toggle physics
   - hard shell photosphere/inner boundary (`lightbulb` vs. `no-inner-boundary`)
@@ -24,15 +24,25 @@ ARAGORN is a modular, hardware-portable, GPU-accelerated NLTE radiative transfer
 I recommend creating a separate conda environment
 
 ```bash
-conda create -n aragorn -c conda-forge python=3.13 numpy scipy h5py astropy pytest ruff
+conda create -n aragorn -c conda-forge python=3.13 numpy scipy h5py astropy pytest ruff cmake ninja scikit-build-core nanobind``
 conda activate aragorn
 pip install jax equinox
 ```
+For Apple Silicon MacOS users, there is support for OpenMP CPU parallelization only (Apple Silicon GPUs lack `float64` hardware support), so please add `llvm-openmp` to the conda installation.
+
 Installation for the development version can be done using
 ```bash
 pip install -e ".[dev]" --no-build-isolation
 pytest
 ```
+Please do run the `pytest` because it will check if the build was successful for your hardware (and the numbers are correct within e.g. $10^{-12}$). If you are running on AMD GPUs, this will check if the JAX + ROCm versions mixed well, because some `jax` versions are known to have computational errors (e.g. see [this blog](https://epicure-hpc.eu/2026/07/09/getting-jax-on-amd-optimising-hybrid-md-simulations-lumi/) about JAX on LUMI).
+
+- By default, `CMakeLists.txt` builds with the CPU `openmp` backend. On a GPU cluster (or when cross-compiling on a CPU login node), pass the backend and target GPU architecture via `CMAKE_ARGS`, e.g.
+
+```bash
+CMAKE_ARGS="-DARAGORN_BACKEND=cuda -ARAGORN_GPU_ARCH=BLACKWELL100" pip install -e ".[dev]" --no-build-isolation
+```
+- If you are trying to install this in a Singularity container which already has a `ROCm` jax installed with specific requirements for the hardware, add an `--no-deps` to the `pip install -e` command.
 
 ## Contributors
 
