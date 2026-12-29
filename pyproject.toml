@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "aragorn"
@@ -9,10 +9,10 @@ description = "Astrophysical Radiative transfer for Arbitrary Geometries with Op
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Aayush Arya" }]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
-    "numpy>=1.26",
-    "scipy>=1.12",
+    "numpy>=2.0",
+    "scipy>=1.14",
     "jax>=0.4.28",
     "equinox>=0.11",
     "h5py>=3.10",
@@ -23,8 +23,10 @@ dependencies = [
 dev = ["pytest>=8.0", "ruff>=0.6"]
 viz = ["matplotlib>=3.8"]
 
-[tool.setuptools.packages.find]
-where = ["python"]
+[tool.scikit-build]
+wheel.packages = ["python/aragorn"]
+cmake.build-type = "Release"
+build-dir = "_skbuild/{wheel_tag}"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
