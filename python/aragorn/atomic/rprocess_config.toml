@@ -1,0 +1,64 @@
+# Per-species atomic data  for r-process kilonova elements.
+#
+# Omitted keys default to None/empty, so a standard adf04-only species needs
+# only ~5 lines, e.g.:
+#   [Zr]
+#   atomic_number = 40
+#   atomic_mass_amu = 91.224
+#   ion_energies_ev = [6.634, 13.13, 23.17]
+#   adf04 = "Mulholland_supplemental_files/zrii.adf04"
+#
+# Recombination entry formats:
+#   recomb_other: ["csv",  src_stage, tgt_stage, rel_path, rate_col]
+#              or ["adas", src_stage, tgt_stage, rel_path, is_dielectronic]
+#   recomb_resolved_adas: [rel_path, is_dielectronic]
+
+[Sr]
+atomic_number = 38
+atomic_mass_amu = 87.62
+resolved_stage = 1
+default_n_levels = 24
+ion_energies_ev = [5.6949, 11.0301, 42.89, 57.0]
+work_per_ion_ev = [124.0, 272.0, 444.0, 608.0]
+adf04 = "Mulholland_supplemental_files/srii_lpm_qub.adf04"
+nist_levels = "SrII_levels_NIST.csv"
+nist_lines = "SrII_lines_NIST_all.csv"
+pi_file = "photoionization/x3837.op_8Lvs"
+pi_max_blocks = 8
+ci_dir = "collisions/SrII_collisional_ionization"
+deduplicate = false
+default_recomb_mode = "total_g"
+recomb_other = [
+  ["csv", 1, 0, "recombination/singh/singh_sr+_recombination.csv", 1],
+  ["csv", 3, 2, "recombination/SrIV-SrIII_DR_RR.dat", 3],
+  ["csv", 4, 3, "recombination/SrV-SrIV_DR_RR.dat", 3],
+]
+recomb_resolved_csv = ["recombination/SrIII-SrII_DR_RR.dat", 3]
+recomb_resolved_adas = [
+  ["recombination/mcelroy/adf48_rr.txt", false],
+  ["recombination/mcelroy/adf09_all.txt", true],
+]
+dataset_label = "Mulholland+24 + Dougan + Ballance + McElroy/Singh"
+
+[Y]
+atomic_number = 39
+atomic_mass_amu = 88.90584
+resolved_stage = 1
+ion_energies_ev = [6.2173, 12.224, 20.524]
+work_per_ion_ev = [124.0, 272.0, 444.0]
+adf04 = "Mulholland_supplemental_files/yii_car_qub.adf04"
+pi_file = "photoionization/x3938.dat"
+pi_bridge = "Fernandez-Menchero/ener_Y1.dat"
+deduplicate = true
+default_recomb_mode = "adas_resolved"
+recomb_other = [
+  ["adas", 1, 0, "recombination/yttrium/Y_II_I_adf48_RR.txt", false],
+  ["adas", 1, 0, "recombination/yttrium/Y_II_I_adf09_DR.txt", true],
+  ["adas", 3, 2, "recombination/yttrium/Y_IV_III_adf48_RR.txt", false],
+  ["adas", 3, 2, "recombination/yttrium/Y_IV_III_adf09_DR.txt", true],
+]
+recomb_resolved_adas = [
+  ["recombination/yttrium/Y_III_II_adf48_RR.txt", false],
+  ["recombination/yttrium/Y_III_II_adf09_DR.txt", true],
+]
+dataset_label = "Mulholland+24 + Fernandez-Menchero + ADAS RR/DR"
