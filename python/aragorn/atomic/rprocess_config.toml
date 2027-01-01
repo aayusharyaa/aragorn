@@ -26,7 +26,6 @@ nist_lines = "SrII_lines_NIST_all.csv"
 pi_file = "photoionization/x3837.op_8Lvs"
 pi_max_blocks = 8
 ci_dir = "collisions/SrII_collisional_ionization"
-deduplicate = false
 default_recomb_mode = "total_g"
 recomb_other = [
   ["csv", 1, 0, "recombination/singh/singh_sr+_recombination.csv", 1],
@@ -49,7 +48,6 @@ work_per_ion_ev = [124.0, 272.0, 444.0]
 adf04 = "Mulholland_supplemental_files/yii_car_qub.adf04"
 pi_file = "photoionization/x3938.dat"
 pi_bridge = "Fernandez-Menchero/ener_Y1.dat"
-deduplicate = true
 default_recomb_mode = "adas_resolved"
 recomb_other = [
   ["adas", 1, 0, "recombination/yttrium/Y_II_I_adf48_RR.txt", false],

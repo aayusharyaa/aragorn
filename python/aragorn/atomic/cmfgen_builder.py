@@ -1,4 +1,4 @@
-"""Build `Element` class objects from CMFGEN atomic data files."""
+"""Build unified multi-ion :class:`Element` atoms from CMFGEN atomic data files."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -60,7 +61,6 @@ _TWO_PHOTON = (
 
 def resolve_cmfgen_root(data_dir: str | Path | None = None) -> Path:
     """Locate the CMFGEN ``atomic/`` directory from ``data_dir``, env vars, or default."""
-
     raw = data_dir or os.environ.get("ARAGORN_CMFGEN_DIR")
     if raw is None and (env_root := os.environ.get("ARAGORN_DATA_DIR")):
         raw = Path(env_root) / "cmfgen" / "atomic"
@@ -78,12 +78,12 @@ def _label_parity(label: str) -> str | None:
 
 
 def _match_label(labels: np.ndarray, target: str) -> np.ndarray:
-    """Match ``target`` exactly, falling back to J-stripped term labels."""
-
+    """Return indices matching ``target`` exactly, falling back to J-stripped term labels."""
     exact = np.where(labels == target)[0]
     if exact.size > 0:
         return exact
-    return np.where(np.array([cmf.strip_j(str(lbl)) for lbl in labels]) == target)[0]
+    stripped = np.array([cmf.strip_j(str(label)) for label in labels])
+    return np.where(stripped == target)[0]
 
 
 def _stage_paths(
@@ -91,22 +91,435 @@ def _stage_paths(
 ) -> tuple[Path, Path, list[Path]]:
     if (symbol, charge) in _SPECIAL_PATHS:
         subdir, osc_name, col_name, phot_names = _SPECIAL_PATHS[(symbol, charge)]
-        d = root / subdir
-        return d / osc_name, d / col_name, [d / p for p in phot_names]
+        stage_dir = root / subdir
+        return stage_dir / osc_name, stage_dir / col_name, [stage_dir / p for p in phot_names]
     if symbol not in _ELEMENTS:
         raise ValueError(f"Unsupported CMFGEN element {symbol!r}")
-    d = root / _ELEMENTS[symbol][0] / _ROMAN[charge] / version
-    if not d.is_dir():
-        raise FileNotFoundError(f"CMFGEN stage directory not found: {d}")
-    return d / "osc_data", d / "col_data", sorted(d.glob("phot_data_[A-Z]"))
+    stage_dir = root / _ELEMENTS[symbol][0] / _ROMAN[charge] / version
+    if not stage_dir.is_dir():
+        raise FileNotFoundError(f"CMFGEN stage directory not found: {stage_dir}")
+    return stage_dir / "osc_data", stage_dir / "col_data", sorted(stage_dir.glob("phot_data_[A-Z]"))
 
 
-def _sample_pi(block, thr_ryd: float, nu_edge_hz: float, hyd, n_pts: int, t_max_k: float):
+def _sample_photoionization_block(
+    block, threshold_ryd: float, nu_edge_hz: float, hyd_tables, n_points: int, t_max_k: float
+) -> tuple[np.ndarray, np.ndarray]:
     k_t_hz = 1.380649e-16 * t_max_k / H_PLANCK
     x_max = max(1.0 + 40.0 * k_t_hz / nu_edge_hz, 4.0)
-    x_grid = np.concatenate([[1.0], 1.0 + np.geomspace(1.0e-5, x_max - 1.0, n_pts - 1)])
-    sigma_mb = cmf.sigma_of_x(block, x_grid, thr_ryd, hyd)
+    x_grid = np.concatenate([[1.0], 1.0 + np.geomspace(1.0e-5, x_max - 1.0, n_points - 1)])
+    sigma_mb = cmf.sigma_of_x(block, x_grid, threshold_ryd, hyd_tables)
     return x_grid * nu_edge_hz, np.maximum(sigma_mb, 0.0) * _MBARN_TO_CM2
+
+
+def _read_cmfgen_stages(
+    root: Path,
+    symbol: str,
+    stage_list: tuple[int, ...],
+    version: str,
+    max_levels_per_stage: int | dict[int, int] | None,
+    include_top_ground: bool,
+) -> list[dict]:
+    """Read raw CMFGEN files for each requested ion stage plus optional top ground state."""
+    raw_stages = []
+    for charge in stage_list:
+        osc_path, col_path, phot_paths = _stage_paths(root, symbol, charge, version)
+        osc = cmf.read_osc(osc_path)
+        col = cmf.read_collision_data(col_path) if col_path.is_file() else None
+        phot = [cmf.read_phot(path) for path in phot_paths if path.is_file()]
+        cap = (
+            max_levels_per_stage.get(charge)
+            if isinstance(max_levels_per_stage, dict)
+            else max_levels_per_stage
+        )
+        n_keep = len(osc.labels) if cap is None else min(int(cap), len(osc.labels))
+        raw_stages.append(
+            {
+                "charge": charge,
+                "osc": osc,
+                "col": col,
+                "phot": phot,
+                "n_keep": n_keep,
+                "labels": osc.labels[:n_keep],
+                "statistical_weight": osc.statistical_weight[:n_keep].astype(float),
+                "energy_cm_inv": osc.energy_cm_inv[:n_keep].astype(float),
+                "ion_energy_cm_inv": float(osc.ion_energy_cm_inv),
+                "is_lumped_top": False,
+            }
+        )
+
+    if include_top_ground:
+        last_phot = raw_stages[-1]["phot"]
+        g_top = float(last_phot[0].g_final) if last_phot else 1.0
+        top_label = str(last_phot[0].final_state[0]) if last_phot else "ground"
+        raw_stages.append(
+            {
+                "charge": stage_list[-1] + 1,
+                "osc": None,
+                "col": None,
+                "phot": [],
+                "n_keep": 1,
+                "labels": np.array([top_label]),
+                "statistical_weight": np.array([g_top]),
+                "energy_cm_inv": np.array([0.0]),
+                "ion_energy_cm_inv": np.nan,
+                "is_lumped_top": True,
+            }
+        )
+    return raw_stages
+
+
+def _build_lines_and_two_photon(
+    symbol: str, raw_stages: list[dict]
+) -> tuple[el.LineList, el.TwoPhotonList | None, list[int]]:
+    """Build bound-bound ``LineList`` and optional H/He ``TwoPhotonList``."""
+    lower_indices, upper_indices, einstein_a, oscillator_f, wavelengths_ang = [], [], [], [], []
+    lines_per_stage = []
+
+    for stage in raw_stages:
+        if stage["is_lumped_top"]:
+            lines_per_stage.append(0)
+            continue
+        osc, n_keep, offset = stage["osc"], stage["n_keep"], stage["offset"]
+        delta_e_cm = osc.energy_cm_inv[osc.upper_idx] - osc.energy_cm_inv[osc.lower_idx]
+        valid = (
+            (osc.lower_idx < n_keep)
+            & (osc.upper_idx < n_keep)
+            & (delta_e_cm > 0.0)
+            & (osc.einstein_a > 0.0)
+        )
+        lower_indices.extend((osc.lower_idx[valid] + offset).tolist())
+        upper_indices.extend((osc.upper_idx[valid] + offset).tolist())
+        einstein_a.extend(osc.einstein_a[valid].tolist())
+        oscillator_f.extend(osc.oscillator_strength[valid].tolist())
+        wavelengths_ang.extend((1.0e8 / delta_e_cm[valid]).tolist())
+        lines_per_stage.append(int(np.sum(valid)))
+
+    lines = el.LineList(
+        lower_idx=np.array(lower_indices, int),
+        upper_idx=np.array(upper_indices, int),
+        einstein_a_s1=np.array(einstein_a),
+        oscillator_strength=np.array(oscillator_f),
+        wavelength_angstrom=np.array(wavelengths_ang),
+    )
+
+    two_photon_lower, two_photon_upper, two_photon_rate = [], [], []
+    for tp_symbol, tp_charge, low_label, up_label, rate_eff in _TWO_PHOTON:
+        if tp_symbol != symbol:
+            continue
+        for stage in raw_stages:
+            if stage["is_lumped_top"] or stage["charge"] != tp_charge:
+                continue
+            low_hits = _match_label(stage["labels"], low_label)
+            up_hits = _match_label(stage["labels"], up_label)
+            if low_hits.size > 0 and up_hits.size > 0:
+                two_photon_lower.append(int(low_hits[0]) + stage["offset"])
+                two_photon_upper.append(int(up_hits[0]) + stage["offset"])
+                two_photon_rate.append(rate_eff)
+
+    two_photon = (
+        el.TwoPhotonList(
+            lower_idx=np.array(two_photon_lower, int),
+            upper_idx=np.array(two_photon_upper, int),
+            einstein_a_s1=np.array(two_photon_rate),
+        )
+        if two_photon_lower
+        else None
+    )
+    return lines, two_photon, lines_per_stage
+
+
+def _build_photoionization(
+    raw_stages: list[dict], hyd_tables, n_pi_points: int, pi_t_max_k: float
+) -> tuple[el.PhotoionizationTable | None, list[tuple[int, int, float | None]]]:
+    """Assemble multi-parent CMFGEN photoionization routes and per-stage coverage counts."""
+    lower_indices, upper_indices, thresholds_ev, freq_rows, sigma_rows = [], [], [], [], []
+    pi_coverage = []  # (n_tabulated, n_missing, lowest_missing_ev)
+
+    for stage_idx, stage in enumerate(raw_stages):
+        if stage["is_lumped_top"] or stage_idx == len(raw_stages) - 1:
+            pi_coverage.append((0, 0, None))
+            continue
+
+        next_stage = raw_stages[stage_idx + 1]
+        has_pi = np.zeros(len(stage["statistical_weight"]), dtype=bool)
+
+        for phot in stage["phot"]:
+            target_indices = np.empty(0, dtype=int)
+            for candidate in phot.final_state:
+                target_indices = _match_label(next_stage["labels"], candidate.strip())
+                if target_indices.size > 0:
+                    break
+            if target_indices.size == 0:
+                if next_stage["is_lumped_top"] or phot.final_exc_hz15 == 0.0:
+                    ref_idx = 0
+                else:
+                    exc_cm_inv = phot.final_exc_hz15 * 1.0e15 / C_LIGHT
+                    ref_idx = int(np.argmin(np.abs(next_stage["energy_cm_inv"] - exc_cm_inv)))
+                ref_term = cmf.strip_j(str(next_stage["labels"][ref_idx]))
+                target_indices = _match_label(next_stage["labels"], ref_term)
+
+            g_target_sum = float(np.sum(next_stage["statistical_weight"][target_indices]))
+            for block in phot.blocks:
+                for level_idx in _match_label(stage["labels"], block.name):
+                    has_pi[level_idx] = True
+                    threshold_ryd = (
+                        stage["ion_energy_cm_inv"] - stage["energy_cm_inv"][level_idx]
+                    ) / _RYDBERG_CM_INV
+                    if threshold_ryd <= 0.0:
+                        continue
+                    for target_idx in target_indices:
+                        edge_cm_inv = (
+                            stage["ion_energy_cm_inv"]
+                            - stage["energy_cm_inv"][level_idx]
+                            + next_stage["energy_cm_inv"][target_idx]
+                        )
+                        if edge_cm_inv <= 0.0:
+                            continue
+                        freq_hz, sigma_cm2 = _sample_photoionization_block(
+                            block,
+                            threshold_ryd,
+                            edge_cm_inv * C_LIGHT,
+                            hyd_tables,
+                            n_pi_points,
+                            pi_t_max_k,
+                        )
+                        branch_weight = (
+                            float(next_stage["statistical_weight"][target_idx]) / g_target_sum
+                        )
+                        lower_indices.append(int(level_idx) + stage["offset"])
+                        upper_indices.append(int(target_idx) + next_stage["offset"])
+                        thresholds_ev.append(edge_cm_inv * _CM_INV_TO_EV)
+                        freq_rows.append(freq_hz)
+                        sigma_rows.append(sigma_cm2 * branch_weight)
+
+        n_missing = int(np.sum(~has_pi))
+        lowest_missing_ev = (
+            float(np.min(stage["energy_cm_inv"][~has_pi]) * _CM_INV_TO_EV) if n_missing else None
+        )
+        pi_coverage.append((int(np.sum(has_pi)), n_missing, lowest_missing_ev))
+
+    table = (
+        el.PhotoionizationTable(
+            lower_idx=np.array(lower_indices, int),
+            upper_idx=np.array(upper_indices, int),
+            threshold_ev=np.array(thresholds_ev),
+            frequency_hz=np.vstack(freq_rows),
+            sigma_cm2=np.vstack(sigma_rows),
+            use_milne_rr=True,
+        )
+        if lower_indices
+        else None
+    )
+    return table, pi_coverage
+
+
+def _build_collisions_and_ci(
+    raw_stages: list[dict],
+    stage_names: list[str],
+    lines_per_stage: list[int],
+    pi_coverage: list[tuple[int, int, float | None]],
+    fill_all_collision_pairs: bool,
+) -> tuple[el.CollisionList | None, el.CollisionalIonizationTable | None, list[el.IonDataSummary]]:
+    """Build tabulated + fallback bound-bound collisions, CMFGEN 'I' CI, and ion summaries."""
+    temp_grids = [
+        stage["col"].temperatures_k
+        for stage in raw_stages
+        if stage["col"] is not None and stage["col"].temperatures_k.size > 0
+    ]
+    common_temps_k = (
+        np.unique(np.concatenate(temp_grids)) if temp_grids else np.array([1e3, 1e4, 1e5])
+    )
+
+    coll_lower, coll_upper, coll_upsilon = [], [], []
+    fb_lower, fb_upper, fb_kind, fb_param = [], [], [], []
+    ci_lower, ci_upper, ci_thresholds_ev, ci_omega_rows = [], [], [], []
+    ion_summaries = []
+
+    for stage_idx, stage in enumerate(raw_stages):
+        stage_name = stage_names[stage_idx]
+        if stage["is_lumped_top"]:
+            ion_summaries.append(
+                el.IonDataSummary(
+                    stage_name, len(stage["statistical_weight"]), 0, notes=("lumped top ground",)
+                )
+            )
+            continue
+
+        col, osc = stage["col"], stage["osc"]
+        offset, n_keep = stage["offset"], stage["n_keep"]
+        next_stage = raw_stages[stage_idx + 1] if stage_idx < len(raw_stages) - 1 else None
+        covered_pairs, accumulated_omega = set(), {}
+
+        if col is not None and col.omega.shape[0] > 0:
+            for low_name, up_name, omega_row in zip(
+                col.lower_labels, col.upper_labels, col.omega, strict=True
+            ):
+                low_hits = _match_label(stage["labels"], str(low_name))
+                if low_hits.size == 0:
+                    low_hits = _match_label(stage["labels"], cmf.strip_j(str(low_name)))
+                if low_hits.size == 0:
+                    continue
+                interp_omega = np.interp(common_temps_k, col.temperatures_k, omega_row)
+
+                if str(up_name).strip() == "I":  # CMFGEN collisional ionization row
+                    if next_stage is None:
+                        continue
+                    next_term = cmf.strip_j(str(next_stage["labels"][0]))
+                    next_hits = _match_label(next_stage["labels"], next_term)
+                    g_low_sum = float(np.sum(stage["statistical_weight"][low_hits]))
+                    g_next_sum = float(np.sum(next_stage["statistical_weight"][next_hits]))
+                    for level_idx in low_hits:
+                        for target_idx in next_hits:
+                            edge_ev = (
+                                stage["ion_energy_cm_inv"]
+                                - stage["energy_cm_inv"][level_idx]
+                                + next_stage["energy_cm_inv"][target_idx]
+                            ) * _CM_INV_TO_EV
+                            if edge_ev <= 0.0:
+                                continue
+                            weight = float(
+                                stage["statistical_weight"][level_idx]
+                                * next_stage["statistical_weight"][target_idx]
+                            ) / (g_low_sum * g_next_sum)
+                            ci_lower.append(int(level_idx) + offset)
+                            ci_upper.append(int(target_idx) + next_stage["offset"])
+                            ci_thresholds_ev.append(float(edge_ev))
+                            ci_omega_rows.append(interp_omega * weight)
+                    continue
+
+                up_hits = _match_label(stage["labels"], str(up_name))
+                if up_hits.size == 0:
+                    up_hits = _match_label(stage["labels"], cmf.strip_j(str(up_name)))
+                if up_hits.size == 0:
+                    continue
+                g_low_sum = float(np.sum(stage["statistical_weight"][low_hits]))
+                g_up_sum = float(np.sum(stage["statistical_weight"][up_hits]))
+                split_weights = low_hits.size > 1 or up_hits.size > 1
+                for idx_a in low_hits:
+                    for idx_b in up_hits:
+                        if idx_a == idx_b:
+                            continue
+                        if stage["energy_cm_inv"][idx_a] <= stage["energy_cm_inv"][idx_b]:
+                            pair = (int(idx_a), int(idx_b))
+                        else:
+                            pair = (int(idx_b), int(idx_a))
+                        weight = (
+                            float(
+                                stage["statistical_weight"][idx_a]
+                                * stage["statistical_weight"][idx_b]
+                            )
+                            / (g_low_sum * g_up_sum)
+                            if split_weights
+                            else 1.0
+                        )
+                        if pair in accumulated_omega:
+                            accumulated_omega[pair] = (
+                                accumulated_omega[pair] + interp_omega * weight
+                            )
+                        else:
+                            accumulated_omega[pair] = interp_omega * weight
+
+            for (low_idx, up_idx), omega_vals in accumulated_omega.items():
+                covered_pairs.add((low_idx, up_idx))
+                coll_lower.append(low_idx + offset)
+                coll_upper.append(up_idx + offset)
+                coll_upsilon.append(omega_vals)
+
+        n_tabulated = len(covered_pairs)
+        n_van_regemorter = n_constant_omega = 0
+        omega_scale = col.omega_scale if col is not None else 1.0
+        omega_f0 = col.omega_f0 if col is not None else 0.1
+
+        for low_raw, up_raw, f_value in zip(
+            osc.lower_idx, osc.upper_idx, osc.oscillator_strength, strict=True
+        ):
+            low_idx, up_idx = int(low_raw), int(up_raw)
+            if (
+                low_idx >= n_keep
+                or up_idx >= n_keep
+                or low_idx == up_idx
+                or stage["energy_cm_inv"][up_idx] <= stage["energy_cm_inv"][low_idx]
+                or (low_idx, up_idx) in covered_pairs
+            ):
+                continue
+            covered_pairs.add((low_idx, up_idx))
+            parity_low = _label_parity(str(stage["labels"][low_idx]))
+            parity_up = _label_parity(str(stage["labels"][up_idx]))
+            is_e1 = f_value > 0.0 and (
+                parity_low is None or parity_up is None or parity_low != parity_up
+            )
+            fb_lower.append(low_idx + offset)
+            fb_upper.append(up_idx + offset)
+            if is_e1:
+                fb_kind.append(el.FALLBACK_VAN_REGEMORTER)
+                fb_param.append(float(f_value) * omega_scale)
+                n_van_regemorter += 1
+            else:
+                fb_kind.append(el.FALLBACK_CMFGEN_OMEGA_F0)
+                fb_param.append(omega_f0)
+                n_constant_omega += 1
+
+        if fill_all_collision_pairs:
+            for low_idx in range(n_keep):
+                for up_idx in range(low_idx + 1, n_keep):
+                    if (
+                        stage["energy_cm_inv"][up_idx] > stage["energy_cm_inv"][low_idx]
+                        and (low_idx, up_idx) not in covered_pairs
+                    ):
+                        covered_pairs.add((low_idx, up_idx))
+                        fb_lower.append(low_idx + offset)
+                        fb_upper.append(up_idx + offset)
+                        fb_kind.append(el.FALLBACK_CMFGEN_OMEGA_F0)
+                        fb_param.append(omega_f0)
+                        n_constant_omega += 1
+
+        n_pi_tab, n_pi_miss, lowest_missing_ev = pi_coverage[stage_idx]
+        ion_summaries.append(
+            el.IonDataSummary(
+                stage_name=stage_name,
+                n_levels=n_keep,
+                n_lines=lines_per_stage[stage_idx],
+                n_coll_tabulated=n_tabulated,
+                n_coll_van_regemorter=n_van_regemorter,
+                n_coll_constant_omega=n_constant_omega,
+                n_pi_tabulated=n_pi_tab,
+                n_pi_missing=n_pi_miss,
+                lowest_missing_pi_ev=lowest_missing_ev,
+                pi_source="CMFGEN phot_data (Milne RR)",
+                recomb_source="Milne from PI",
+                ci_source="CMFGEN col_data 'I'" if ci_lower else "none",
+                notes=("no col_data; all collisions use fallbacks",) if col is None else (),
+            )
+        )
+
+    collisions = (
+        el.CollisionList(
+            lower_idx=np.array(coll_lower, int),
+            upper_idx=np.array(coll_upper, int),
+            temperatures_k=common_temps_k,
+            upsilon=(
+                np.vstack(coll_upsilon) if coll_upsilon else np.zeros((0, len(common_temps_k)))
+            ),
+            fallback_lower_idx=np.array(fb_lower, int) if fb_lower else None,
+            fallback_upper_idx=np.array(fb_upper, int) if fb_upper else None,
+            fallback_kind=np.array(fb_kind, dtype=np.int32) if fb_kind else None,
+            fallback_param=np.array(fb_param) if fb_param else None,
+        )
+        if (coll_lower or fb_lower)
+        else None
+    )
+    collisional_ionization = (
+        el.CollisionalIonizationTable(
+            omega_lower_idx=np.array(ci_lower, int),
+            omega_upper_idx=np.array(ci_upper, int),
+            omega_threshold_ev=np.array(ci_thresholds_ev),
+            omega_temperatures_k=common_temps_k,
+            omega=np.vstack(ci_omega_rows),
+        )
+        if ci_lower
+        else None
+    )
+    return collisions, collisional_ionization, ion_summaries
 
 
 def load_cmfgen_element(
@@ -121,35 +534,7 @@ def load_cmfgen_element(
     n_pi_points: int = 200,
     pi_t_max_k: float = 5.0e4,
 ) -> el.Element:
-    """Build a multi-ion :class:`Element` from CMFGEN atomic data files.
-
-    Parameters
-    ----------
-    symbol : `str`
-        Element symbol (e.g. ``"H"``, ``"He"``, ``"O"``, ``"Fe"``, ``"Co"``).
-    stages : `sequence` of `int`
-        Strictly consecutive ascending ion charges (0 = neutral, e.g. ``(0, 1, 2)``).
-    data_dir : `str`, `pathlib.Path`, or `None`, optional
-        Path to CMFGEN ``atomic/`` directory; auto-resolved if omitted.
-    version : `str`, optional
-        CMFGEN dated subdirectory name for metal ions (default ``"19apr23"``).
-    max_levels_per_stage : `int`, `dict`, or `None`, optional
-        Optional cap on bound levels kept per stage (int or ``{charge: n_max}``).
-    include_top_ground : `bool`, optional
-        Append ``stages[-1] + 1`` as a single ground state so the top ion can ionize.
-    fill_all_collision_pairs : `bool`, optional
-        Assign CMFGEN's ``omega_f0`` fallback to all non-radiative pairs missing
-        from ``col_data`` (default ``False`` keeps Fe-group tables compact).
-    n_pi_points : `int`, optional
-        Frequency points per photoionization route (default 200).
-    pi_t_max_k : `float`, optional
-        Upper temperature [K] used to size the photoionization energy grid.
-
-    Returns
-    -------
-    element : `Element`
-        Validated Equinox pytree with ``element.summary`` populated.
-    """
+    """Build a multi-ion :class:`Element` from CMFGEN atomic data files."""
     stage_list = tuple(int(s) for s in stages)
     if not stage_list or any(
         b != a + 1 for a, b in zip(stage_list[:-1], stage_list[1:], strict=True)
@@ -158,375 +543,55 @@ def load_cmfgen_element(
 
     root = resolve_cmfgen_root(data_dir)
     hyd_dir = root / "HYD" / "I" / "5dec96"
-    hyd = cmf.read_hyd_tables(hyd_dir) if hyd_dir.is_dir() else None
+    hyd_tables = cmf.read_hyd_tables(hyd_dir) if hyd_dir.is_dir() else None
 
-    # Read raw CMFGEN files per ion stage
-    raw_stages = []
-    for q in stage_list:
-        osc_p, col_p, phot_ps = _stage_paths(root, symbol, q, version)
-        osc = cmf.read_osc(osc_p)
-        col = cmf.read_collision_data(col_p) if col_p.is_file() else None
-        phot = [cmf.read_phot(p) for p in phot_ps if p.is_file()]
-        cap = (
-            max_levels_per_stage.get(q)
-            if isinstance(max_levels_per_stage, dict)
-            else max_levels_per_stage
-        )
-        n_keep = len(osc.labels) if cap is None else min(int(cap), len(osc.labels))
-        raw_stages.append(
-            {
-                "charge": q,
-                "osc": osc,
-                "col": col,
-                "phot": phot,
-                "n_keep": n_keep,
-                "labels": osc.labels[:n_keep],
-                "g": osc.statistical_weight[:n_keep].astype(float),
-                "energy_cm": osc.energy_cm_inv[:n_keep].astype(float),
-                "ip_cm": float(osc.ion_energy_cm_inv),
-                "lumped": False,
-            }
-        )
+    raw_stages = _read_cmfgen_stages(
+        root, symbol, stage_list, version, max_levels_per_stage, include_top_ground
+    )
 
-    if include_top_ground:
-        last_phot = raw_stages[-1]["phot"]
-        g_top = float(last_phot[0].g_final) if last_phot else 1.0
-        lbl_top = str(last_phot[0].final_state[0]) if last_phot else "ground"
-        raw_stages.append(
-            {
-                "charge": stage_list[-1] + 1,
-                "osc": None,
-                "col": None,
-                "phot": [],
-                "n_keep": 1,
-                "labels": np.array([lbl_top]),
-                "g": np.array([g_top]),
-                "energy_cm": np.array([0.0]),
-                "ip_cm": np.nan,
-                "lumped": True,
-            }
-        )
-
-    # Concatenate state manifold in ascending ion-stage order
     stage_names, stage_charges, stage_offsets = [], [], [0]
     state_names, stage_of_state, charge_of_state, ion_energy_ev = [], [], [], []
-    for k, stg in enumerate(raw_stages):
-        q, n_lvl = stg["charge"], len(stg["g"])
-        stg["offset"] = stage_offsets[-1]
-        name = f"{symbol} {_ROMAN[q]}"
-        stage_names.append(name)
-        stage_charges.append(q)
-        stage_offsets.append(stg["offset"] + n_lvl)
-        state_names.extend(f"{name} {lbl}" for lbl in stg["labels"])
-        stage_of_state.extend([k] * n_lvl)
-        charge_of_state.extend([q] * n_lvl)
-        if k < len(raw_stages) - 1:
-            ion_energy_ev.append(stg["ip_cm"] * _CM_INV_TO_EV)
+    for stage_idx, stage in enumerate(raw_stages):
+        charge = stage["charge"]
+        n_levels = len(stage["statistical_weight"])
+        stage["offset"] = stage_offsets[-1]
+        stage_name = f"{symbol} {_ROMAN[charge]}"
+        stage_names.append(stage_name)
+        stage_charges.append(charge)
+        stage_offsets.append(stage["offset"] + n_levels)
+        state_names.extend(f"{stage_name} {label}" for label in stage["labels"])
+        stage_of_state.extend([stage_idx] * n_levels)
+        charge_of_state.extend([charge] * n_levels)
+        if stage_idx < len(raw_stages) - 1:
+            ion_energy_ev.append(stage["ion_energy_cm_inv"] * _CM_INV_TO_EV)
 
-    energy_ev = np.concatenate([s["energy_cm"] * _CM_INV_TO_EV for s in raw_stages])
-    g_arr = np.concatenate([s["g"] for s in raw_stages])
-
-    # Bound-bound radiative transitions
-    line_lo, line_up, line_a, line_f, line_wl, lines_per_stage = [], [], [], [], [], []
-    for stg in raw_stages:
-        if stg["lumped"]:
-            lines_per_stage.append(0)
-            continue
-        osc, n_keep, off = stg["osc"], stg["n_keep"], stg["offset"]
-        de_cm = osc.energy_cm_inv[osc.upper_idx] - osc.energy_cm_inv[osc.lower_idx]
-        ok = (
-            (osc.lower_idx < n_keep)
-            & (osc.upper_idx < n_keep)
-            & (de_cm > 0.0)
-            & (osc.einstein_a > 0.0)
-        )
-        line_lo.extend((osc.lower_idx[ok] + off).tolist())
-        line_up.extend((osc.upper_idx[ok] + off).tolist())
-        line_a.extend(osc.einstein_a[ok].tolist())
-        line_f.extend(osc.oscillator_strength[ok].tolist())
-        line_wl.extend((1.0e8 / de_cm[ok]).tolist())
-        lines_per_stage.append(int(np.sum(ok)))
-
-    lines = el.LineList(
-        jnp.asarray(line_lo, dtype=jnp.int64),
-        jnp.asarray(line_up, dtype=jnp.int64),
-        jnp.asarray(line_a),
-        jnp.asarray(line_f),
-        jnp.asarray(line_wl),
+    lines, two_photon, lines_per_stage = _build_lines_and_two_photon(symbol, raw_stages)
+    photoionization, pi_coverage = _build_photoionization(
+        raw_stages, hyd_tables, n_pi_points, pi_t_max_k
+    )
+    collisions, collisional_ionization, ion_summaries = _build_collisions_and_ci(
+        raw_stages, stage_names, lines_per_stage, pi_coverage, fill_all_collision_pairs
     )
 
-    # Two-photon decays (H I, He I, He II)
-    tp_lo, tp_up, tp_a = [], [], []
-    for sym, q, lo_lbl, up_lbl, a_eff in _TWO_PHOTON:
-        if sym != symbol:
-            continue
-        for stg in raw_stages:
-            if stg["lumped"] or stg["charge"] != q:
-                continue
-            lo_h, up_h = _match_label(stg["labels"], lo_lbl), _match_label(stg["labels"], up_lbl)
-            if lo_h.size > 0 and up_h.size > 0:
-                tp_lo.append(int(lo_h[0]) + stg["offset"])
-                tp_up.append(int(up_h[0]) + stg["offset"])
-                tp_a.append(a_eff)
-    two_photon = (
-        el.TwoPhotonList(jnp.asarray(tp_lo), jnp.asarray(tp_up), jnp.asarray(tp_a))
-        if tp_lo
-        else None
-    )
-
-    # Photoionization routes (multi-parent phot_data_A/B/...)
-    pi_lo, pi_up, pi_thr, pi_freq, pi_sig = [], [], [], [], []
-    pi_counts = []  # (n_tab, n_miss, lowest_miss_ev)
-    for k, stg in enumerate(raw_stages):
-        if stg["lumped"] or k == len(raw_stages) - 1:
-            pi_counts.append((0, 0, None))
-            continue
-        nxt = raw_stages[k + 1]
-        has_pi = np.zeros(len(stg["g"]), dtype=bool)
-        for phot in stg["phot"]:
-            targets = np.empty(0, dtype=int)
-            for cand in phot.final_state:
-                targets = _match_label(nxt["labels"], cand.strip())
-                if targets.size > 0:
-                    break
-            if targets.size == 0:
-                ref = (
-                    0
-                    if (nxt["lumped"] or phot.final_exc_hz15 == 0.0)
-                    else int(
-                        np.argmin(np.abs(nxt["energy_cm"] - phot.final_exc_hz15 * 1.0e15 / C_LIGHT))
-                    )
-                )
-                targets = _match_label(nxt["labels"], cmf.strip_j(str(nxt["labels"][ref])))
-            g_tgt_sum = float(np.sum(nxt["g"][targets]))
-
-            for blk in phot.blocks:
-                for lvl_i in _match_label(stg["labels"], blk.name):
-                    has_pi[lvl_i] = True
-                    thr_ryd = (stg["ip_cm"] - stg["energy_cm"][lvl_i]) / _RYDBERG_CM_INV
-                    if thr_ryd <= 0.0:
-                        continue
-                    for tgt_k in targets:
-                        edge_cm = stg["ip_cm"] - stg["energy_cm"][lvl_i] + nxt["energy_cm"][tgt_k]
-                        if edge_cm <= 0.0:
-                            continue
-                        freq_hz, sig_cm2 = _sample_pi(
-                            blk, thr_ryd, edge_cm * C_LIGHT, hyd, n_pi_points, pi_t_max_k
-                        )
-                        pi_lo.append(int(lvl_i) + stg["offset"])
-                        pi_up.append(int(tgt_k) + nxt["offset"])
-                        pi_thr.append(edge_cm * _CM_INV_TO_EV)
-                        pi_freq.append(freq_hz)
-                        pi_sig.append(sig_cm2 * float(nxt["g"][tgt_k]) / g_tgt_sum)
-
-        n_miss = int(np.sum(~has_pi))
-        low_ev = float(np.min(stg["energy_cm"][~has_pi]) * _CM_INV_TO_EV) if n_miss else None
-        pi_counts.append((int(np.sum(has_pi)), n_miss, low_ev))
-
-    photoionization = (
-        el.PhotoionizationTable(
-            jnp.asarray(pi_lo),
-            jnp.asarray(pi_up),
-            jnp.asarray(pi_thr),
-            jnp.asarray(np.vstack(pi_freq)),
-            jnp.asarray(np.vstack(pi_sig)),
-            use_milne_rr=True,
-        )
-        if pi_lo
-        else None
-    )
-
-    # Collisions (tabulated Upsilon + van Regemorter / Omega_f0) & CMFGEN 'I' CI
-    t_grids = [
-        s["col"].temperatures_k
-        for s in raw_stages
-        if s["col"] is not None and s["col"].temperatures_k.size
-    ]
-    common_temps = np.unique(np.concatenate(t_grids)) if t_grids else np.array([1e3, 1e4, 1e5])
-
-    col_lo, col_up, col_ups = [], [], []
-    fb_lo, fb_up, fb_kind, fb_param = [], [], [], []
-    ci_lo, ci_up, ci_thr, ci_rows = [], [], [], []
-    ion_summaries = []
-
-    for k, stg in enumerate(raw_stages):
-        name = stage_names[k]
-        if stg["lumped"]:
-            ion_summaries.append(
-                el.IonDataSummary(name, len(stg["g"]), 0, notes=("lumped top ground",))
-            )
-            continue
-
-        col, osc, off, n_keep = stg["col"], stg["osc"], stg["offset"], stg["n_keep"]
-        nxt = raw_stages[k + 1] if k < len(raw_stages) - 1 else None
-        covered, accum = set(), {}
-
-        if col is not None and col.omega.shape[0] > 0:
-            for lo_name, up_name, row in zip(
-                col.lower_labels, col.upper_labels, col.omega, strict=True
-            ):
-                lo_h = _match_label(stg["labels"], str(lo_name))
-                if lo_h.size == 0:
-                    lo_h = _match_label(stg["labels"], cmf.strip_j(str(lo_name)))
-                if lo_h.size == 0:
-                    continue
-                interp = np.interp(common_temps, col.temperatures_k, row)
-
-                if str(up_name).strip() == "I":  # CMFGEN collisional ionization row
-                    if nxt is None:
-                        continue
-                    nxt_h = _match_label(nxt["labels"], cmf.strip_j(str(nxt["labels"][0])))
-                    g_lo_sum, g_nxt_sum = (
-                        float(np.sum(stg["g"][lo_h])),
-                        float(np.sum(nxt["g"][nxt_h])),
-                    )
-                    for i in lo_h:
-                        for tgt in nxt_h:
-                            edge_ev = (
-                                stg["ip_cm"] - stg["energy_cm"][i] + nxt["energy_cm"][tgt]
-                            ) * _CM_INV_TO_EV
-                            if edge_ev > 0.0:
-                                ci_lo.append(int(i) + off)
-                                ci_up.append(int(tgt) + nxt["offset"])
-                                ci_thr.append(float(edge_ev))
-                                ci_rows.append(
-                                    interp
-                                    * float(stg["g"][i] * nxt["g"][tgt])
-                                    / (g_lo_sum * g_nxt_sum)
-                                )
-                    continue
-
-                up_h = _match_label(stg["labels"], str(up_name))
-                if up_h.size == 0:
-                    up_h = _match_label(stg["labels"], cmf.strip_j(str(up_name)))
-                if up_h.size == 0:
-                    continue
-                g_lo_sum, g_up_sum = float(np.sum(stg["g"][lo_h])), float(np.sum(stg["g"][up_h]))
-                split = lo_h.size > 1 or up_h.size > 1
-                for a in lo_h:
-                    for b in up_h:
-                        if a == b:
-                            continue
-                        pair = (
-                            (int(a), int(b))
-                            if stg["energy_cm"][a] <= stg["energy_cm"][b]
-                            else (int(b), int(a))
-                        )
-                        w = (
-                            float(stg["g"][a] * stg["g"][b]) / (g_lo_sum * g_up_sum)
-                            if split
-                            else 1.0
-                        )
-                        accum[pair] = accum[pair] + interp * w if pair in accum else interp * w
-
-            for (i, j), om in accum.items():
-                covered.add((i, j))
-                col_lo.append(i + off)
-                col_up.append(j + off)
-                col_ups.append(om)
-
-        n_tab, n_vreg, n_const = len(covered), 0, 0
-        omega_scale = col.omega_scale if col is not None else 1.0
-        omega_f0 = col.omega_f0 if col is not None else 0.1
-
-        for lo_i, up_i, f_val in zip(
-            osc.lower_idx, osc.upper_idx, osc.oscillator_strength, strict=True
-        ):
-            i, j = int(lo_i), int(up_i)
-            if (
-                i >= n_keep
-                or j >= n_keep
-                or i == j
-                or stg["energy_cm"][j] <= stg["energy_cm"][i]
-                or (i, j) in covered
-            ):
-                continue
-            covered.add((i, j))
-            p_lo, p_up = _label_parity(str(stg["labels"][i])), _label_parity(str(stg["labels"][j]))
-            is_e1 = f_val > 0.0 and (p_lo is None or p_up is None or p_lo != p_up)
-            fb_lo.append(i + off)
-            fb_up.append(j + off)
-            if is_e1:
-                fb_kind.append(el.FALLBACK_VAN_REGEMORTER)
-                fb_param.append(float(f_val) * omega_scale)
-                n_vreg += 1
-            else:
-                fb_kind.append(el.FALLBACK_CMFGEN_OMEGA_F0)
-                fb_param.append(omega_f0)
-                n_const += 1
-
-        if fill_all_collision_pairs:
-            for i in range(n_keep):
-                for j in range(i + 1, n_keep):
-                    if stg["energy_cm"][j] > stg["energy_cm"][i] and (i, j) not in covered:
-                        covered.add((i, j))
-                        fb_lo.append(i + off)
-                        fb_up.append(j + off)
-                        fb_kind.append(el.FALLBACK_CMFGEN_OMEGA_F0)
-                        fb_param.append(omega_f0)
-                        n_const += 1
-
-        n_pi_tab, n_pi_miss, low_miss = pi_counts[k]
-        ion_summaries.append(
-            el.IonDataSummary(
-                stage_name=name,
-                n_levels=n_keep,
-                n_lines=lines_per_stage[k],
-                n_coll_tabulated=n_tab,
-                n_coll_van_regemorter=n_vreg,
-                n_coll_constant_omega=n_const,
-                n_pi_tabulated=n_pi_tab,
-                n_pi_missing=n_pi_miss,
-                lowest_missing_pi_ev=low_miss,
-                pi_source="CMFGEN phot_data (Milne RR)",
-                recomb_source="Milne from PI",
-                ci_source="CMFGEN col_data 'I'" if ci_lo else "none",
-                notes=("no col_data; all collisions use fallbacks",) if col is None else (),
-            )
-        )
-
-    collisions = (
-        el.CollisionList(
-            lower_idx=jnp.asarray(col_lo, dtype=jnp.int64),
-            upper_idx=jnp.asarray(col_up, dtype=jnp.int64),
-            temperatures_k=jnp.asarray(common_temps),
-            upsilon=jnp.asarray(
-                np.vstack(col_ups) if col_ups else np.zeros((0, len(common_temps)))
-            ),
-            fallback_lower_idx=jnp.asarray(fb_lo, dtype=jnp.int64),
-            fallback_upper_idx=jnp.asarray(fb_up, dtype=jnp.int64),
-            fallback_kind=jnp.asarray(fb_kind, dtype=jnp.int32),
-            fallback_param=jnp.asarray(fb_param),
-        )
-        if (col_lo or fb_lo)
-        else None
-    )
-    ci_table = (
-        el.CollisionalIonizationTable.from_omega(
-            ci_lo, ci_up, ci_thr, common_temps, np.vstack(ci_rows)
-        )
-        if ci_lo
-        else None
-    )
-
-    _, atomic_num, atomic_mass = _ELEMENTS[symbol]
-    return el.Element(
+    _, atomic_number, atomic_mass_amu = _ELEMENTS[symbol]
+    element = el.Element(
         symbol=symbol,
-        atomic_number=atomic_num,
-        atomic_mass_amu=atomic_mass,
+        atomic_number=atomic_number,
+        atomic_mass_amu=atomic_mass_amu,
         stage_names=tuple(stage_names),
         stage_charges=tuple(stage_charges),
         stage_offsets=tuple(stage_offsets),
         state_names=tuple(state_names),
-        stage_of_state=jnp.asarray(stage_of_state, dtype=jnp.int32),
-        charge_of_state=jnp.asarray(charge_of_state, dtype=jnp.int32),
-        energy_ev=jnp.asarray(energy_ev),
-        ion_energy_ev=jnp.asarray(ion_energy_ev),
-        statistical_weight=jnp.asarray(g_arr),
+        stage_of_state=np.array(stage_of_state, dtype=np.int32),
+        charge_of_state=np.array(charge_of_state, dtype=np.int32),
+        energy_ev=np.concatenate([s["energy_cm_inv"] * _CM_INV_TO_EV for s in raw_stages]),
+        ion_energy_ev=np.array(ion_energy_ev),
+        statistical_weight=np.concatenate([s["statistical_weight"] for s in raw_stages]),
         lines=lines,
         collisions=collisions,
         photoionization=photoionization,
-        collisional_ionization=ci_table,
+        collisional_ionization=collisional_ionization,
         two_photon=two_photon,
         summary=el.AtomicDataSummary(symbol, f"CMFGEN ({version})", tuple(ion_summaries)),
     )
+    return jax.tree.map(jnp.asarray, element)

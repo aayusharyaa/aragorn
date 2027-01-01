@@ -17,19 +17,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aragorn.constants import ANGSTROM_TO_CM, C_LIGHT
+from aragorn._utils import is_concrete
+from aragorn.constants import ANGSTROM_TO_CM, C_LIGHT, EV_TO_ERG, H_PLANCK
+
+_RYDBERG_EV = 13.605693122994
+_HZ_PER_EV = EV_TO_ERG / H_PLANCK
 
 # Provenance codes for analytic bound-bound electron collision fallbacks
 # in case R-Matrix or other collision rates are not available
 FALLBACK_VAN_REGEMORTER: int = 1 # van Regemorter (1962) formula for E1-allowed lines (Omega ~ f_lu)
 FALLBACK_CMFGEN_OMEGA_F0: int = 2 # CMFGEN constant fallback Omega for forbidden (f_lu = 0) pairs ("OMEGA if f=0")
 FALLBACK_MULHOLLAND_AXELROD: int = 3 # Axelrod (1980) or modified Axelrod in Mulholland et al (2024) for r-process elements
-
-
-def _is_concrete(array: jax.Array) -> bool:
-    """Return True if ``array`` holds concrete values rather than a JAX tracer.
-    """
-    return not isinstance(array, jax.core.Tracer)
 
 
 class LineList(eqx.Module):
@@ -83,11 +81,11 @@ class CollisionList(eqx.Module):
     temperatures_k: jax.Array  # strictly increasing [K]
     upsilon: jax.Array # shape (n_tabulated_pairs, n_temperatures)
 
-    # Analytic fallback pairs: one entry per fallback transition pair
-    fallback_lower_idx: jax.Array
-    fallback_upper_idx: jax.Array
-    fallback_kind: jax.Array        # FALLBACK_* provenance code
-    fallback_param: jax.Array       # f_lu * scale, constant Omega, or Axelrod alpha
+    # Analytic fallback pairs (None if all collisions are tabulated)
+    fallback_lower_idx: jax.Array | None = None
+    fallback_upper_idx: jax.Array | None = None
+    fallback_kind: jax.Array | None = None  # FALLBACK_* provenance code
+    fallback_param: jax.Array | None = None  # f_lu * scale, constant Omega, or Axelrod alpha
 
 
 class PhotoionizationTable(eqx.Module):
@@ -152,25 +150,25 @@ class CollisionalIonizationTable(eqx.Module):
     (iii) and analytic Seaton (kind=1) or Lotz 1967 (kind=2) fallbacks.
     """
 
-    # Transitions with tabulated sigma(E) (where Maxwellian integral is performed at given T_e)
-    sigma_lower_idx: jax.Array
-    sigma_upper_idx: jax.Array
-    sigma_energy_ev: jax.Array # shape (n_sigma_channels, n_energy) [eV]
-    sigma_cm2: jax.Array # shape (n_sigma_channels, n_energy) [cm^2]
+    # Transitions with tabulated sigma(E) (Maxwellian-averaged at T_e)
+    sigma_lower_idx: jax.Array | None = None
+    sigma_upper_idx: jax.Array | None = None
+    sigma_energy_ev: jax.Array | None = None  # shape (n_sigma_channels, n_energy) [eV]
+    sigma_cm2: jax.Array | None = None  # shape (n_sigma_channels, n_energy) [cm^2]
 
     # Tabulated Omega_CI(T) channels (CMFGEN 'I' rows)
-    omega_lower_idx: jax.Array
-    omega_upper_idx: jax.Array
-    omega_threshold_ev: jax.Array
-    omega_temperatures_k: jax.Array
-    omega: jax.Array # shape (n_omega_channels, n_temperatures)
+    omega_lower_idx: jax.Array | None = None
+    omega_upper_idx: jax.Array | None = None
+    omega_threshold_ev: jax.Array | None = None
+    omega_temperatures_k: jax.Array | None = None
+    omega: jax.Array | None = None  # shape (n_omega_channels, n_temperatures)
 
     # Analytic fallback channels (kind: 1 = Seaton threshold, 2 = Lotz 1967)
-    fallback_lower_idx: jax.Array
-    fallback_upper_idx: jax.Array
-    fallback_threshold_ev: jax.Array
-    fallback_param: jax.Array  # threshold sigma [cm^2] or valence electron count
-    fallback_kind: jax.Array
+    fallback_lower_idx: jax.Array | None = None
+    fallback_upper_idx: jax.Array | None = None
+    fallback_threshold_ev: jax.Array | None = None
+    fallback_param: jax.Array | None = None  # threshold sigma [cm^2] or valence electron count
+    fallback_kind: jax.Array | None = None
 
 
 class NonThermalTable(eqx.Module):
@@ -298,10 +296,8 @@ class Element(eqx.Module):
         """Cumulative ground-state energy [eV] of each stage above stage 0.
         """
         if self.n_stages <= 1:
-            return jnp.zeros((self.n_stages,), dtype=jnp.float64)
-        return jnp.concatenate(
-            [jnp.zeros((1,), dtype=jnp.float64), jnp.cumsum(self.ion_energy_ev)]
-        )
+            return jnp.zeros(self.n_stages)
+        return jnp.concatenate([jnp.zeros(1), jnp.cumsum(self.ion_energy_ev)])
 
     @property
     def energy_abs_ev(self) -> jax.Array:
@@ -335,7 +331,7 @@ class Element(eqx.Module):
             raise ValueError("ion_energy_ev must have length n_stages - 1")
 
         # Concrete host-side checks (skipped on JAX tracers inside jit/vmap)
-        if _is_concrete(self.energy_ev) and _is_concrete(self.statistical_weight):
+        if is_concrete(self.energy_ev) and is_concrete(self.statistical_weight):
             if not (
                 np.all(np.isfinite(np.asarray(self.energy_ev)))
                 and np.all(np.isfinite(np.asarray(self.ion_energy_ev)))
@@ -343,10 +339,31 @@ class Element(eqx.Module):
             ):
                 raise ValueError("energies must be finite and statistical weights > 0")
 
-        if self.lines.n_lines > 0 and _is_concrete(self.lines.lower_idx):
+        if self.lines.n_lines > 0 and is_concrete(self.lines.lower_idx):
             lo, up = np.asarray(self.lines.lower_idx), np.asarray(self.lines.upper_idx)
             if np.any((lo < 0) | (up < 0) | (lo >= n_states) | (up >= n_states)):
                 raise ValueError("line indices out of bounds for state manifold")
             e_abs = np.asarray(self.energy_abs_ev)
             if np.any(e_abs[up] <= e_abs[lo]):
                 raise ValueError("every radiative line must satisfy E_upper > E_lower")
+
+
+def hydrogenic_photoionization(
+    threshold_ev: float, residual_charge: float, *, n_points: int = 200, max_ratio: float = 30.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Kramers hydrogenic bound-free cross section (Gaunt factor = 1)."""
+    n_eff = residual_charge * np.sqrt(_RYDBERG_EV / threshold_ev)
+    energy_ev = threshold_ev * np.geomspace(1.0, max_ratio, n_points)
+    sigma_cm2 = 7.906e-18 * n_eff / (residual_charge**2) * (threshold_ev / energy_ev) ** 3
+    return energy_ev * _HZ_PER_EV, sigma_cm2
+
+
+def lotz_collisional_ionization(
+    threshold_ev: float, *, n_points: int = 100, n_valence: int = 1
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lotz (1968) analytic electron-impact collisional ionization cross section."""
+    energy_ev = threshold_ev * np.geomspace(1.0, 100.0, n_points)
+    sigma_cm2 = (
+        4.5e-14 * float(n_valence) * np.log(energy_ev / threshold_ev) / (energy_ev * threshold_ev)
+    )
+    return energy_ev, np.maximum(sigma_cm2, 0.0)

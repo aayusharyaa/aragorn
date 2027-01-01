@@ -1,4 +1,5 @@
 """Raw file readers for the atomic data, to parse the following formats
+used by the Belfast group
 
 - ADAS ``adf04`` (energy levels, Einstein A-values, effective collision
   strengths ``Upsilon(T)``) e.g. in Mulholland+24
@@ -117,13 +118,8 @@ def config_parity(config_str: str | None, letters: str = _L_LETTERS_STD) -> int 
     return sum(orbital_l * occ for _n, orbital_l, occ in shells) % 2
 
 
-# ---------------------------------------------------------------------------
-# ADAS adf04 reader (levels, Einstein A-values, Upsilon(T))
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
-class Adf04Data:
+class ADF04Data:
     """Parsed ADAS ``adf04`` file (levels, A-values, and collision strengths).
 
     In ADAS ``adf04`` files, transition rows list ``upper_idx`` FIRST and
@@ -147,7 +143,7 @@ _TERM_RE = re.compile(r"\(\s*(\d+)\s*\)\s*(\d+)\s*\(\s*([\d.]+)\s*\)$")
 _ADAS_TOKEN_RE = re.compile(r"[+-]?\d+\.\d+[+-]\d+|[+-]?\d+(?:\.\d*)?(?:[EeDd][+-]?\d+)?")
 
 
-def read_adf04(path: str | Path, text: str | None = None) -> Adf04Data:
+def read_adf04(path: str | Path, text: str | None = None) -> ADF04Data:
     """Parse an ADAS ``adf04`` file into an :class:`Adf04Data` record.
 
     Handles both original ADAS temperature headers (``2.00  3  T_1 ... T_n``)
@@ -283,7 +279,7 @@ def read_adf04(path: str | Path, text: str | None = None) -> Adf04Data:
         if upsilon_rows
         else np.zeros((0, n_temps), dtype=np.float64)
     )
-    return Adf04Data(
+    return ADF04Data(
         path=path_str,
         header=header,
         levels=levels,

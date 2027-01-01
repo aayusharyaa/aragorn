@@ -1,8 +1,16 @@
-"""Create `Element` objects out of the atomic data for r-process
-elements using the Belfast atomic data loaded through `adas_reader.py`.
+"""Unified TOML-driven loader for r-process kilonova :class:`Element` atoms.
 
-For each element/species the configurations/filepaths metadata
-are in ``rprocess_species.toml``
+Species file layouts and metadata live in ``rprocess_config.toml`` (read via
+the standard library ``tomllib``). Adding a new r-process species (Zr, Te, Ce,
+La, Nd) or swapping a CSV recombination table for an ADAS ``adf09``/``adf48``
+file only edits ``rprocess_config.toml``.
+
+Data-handling fixes applied by default
+--------------------------------------
+1. Belfast R-matrix PI blocks shift per level to NIST/``adf04`` thresholds.
+2. Ballance DW-CA ``caxout`` energies scale by each level's exact IP.
+3. ADAS ``adf09``/``adf48`` parent weights normalize only over active parents.
+4. ``RecombinationTail`` subtracts only matched model-atom levels from ``ALFT``.
 """
 
 from __future__ import annotations
@@ -12,6 +20,7 @@ import tomllib
 from fractions import Fraction
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
@@ -25,10 +34,12 @@ _RYDBERG_CM_INV = 109737.31568160
 _RYDBERG_EV = 13.605693122994
 _HZ_PER_EV = EV_TO_ERG / H_PLANCK
 _MBARN_TO_CM2 = 1.0e-18
+# Floor applied before taking log10(alpha) so zero DR rates at low T never yield -inf/NaN
+_MIN_POSITIVE_RATE = 1.0e-300
 _L_LETTERS = "SPDFGHIK"
 _ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII")
 
-_SPECIES_TOML = Path(__file__).with_name("rprocess_species.toml")
+_SPECIES_TOML = Path(__file__).with_name("rprocess_config.toml")
 _DEFAULT_KN_DIR = (
     Path.home()
     / "Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/kilonovae/atomic_data"
@@ -36,10 +47,10 @@ _DEFAULT_KN_DIR = (
 
 
 def load_species_registry(toml_path: str | Path | None = None) -> dict[str, dict]:
-    """Load species configurations from ``rprocess_species.toml`` (or custom path)."""
+    """Load species configurations from ``rprocess_config.toml`` (or custom path)."""
     path = Path(toml_path) if toml_path is not None else _SPECIES_TOML
-    with path.open("rb") as fh:
-        return tomllib.load(fh)
+    with path.open("rb") as file_handle:
+        return tomllib.load(file_handle)
 
 
 def resolve_rprocess_data_dir(data_dir: str | Path | None = None) -> Path:
@@ -55,9 +66,50 @@ def resolve_rprocess_data_dir(data_dir: str | Path | None = None) -> Path:
     )
 
 
+def rebin_photoionization(
+    frequency_hz: np.ndarray,
+    sigma_cm2: np.ndarray,
+    *,
+    n_points: int = 500,
+    n_near_edge: int = 180,
+    near_edge_ratio: float = 1.6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Integral-preserving rebinning of a dense Belfast R-matrix photoionization grid.
+
+    Uses cumulative trapezoidal bin averages so narrow autoionizing resonances
+    retain their true integrated area when shrinking 100k-point R-matrix tables
+    down to ``n_points`` for GPU quadrature.
+    """
+    freq = np.asarray(frequency_hz)
+    sigma = np.asarray(sigma_cm2)
+    if freq.size <= n_points:
+        return freq, sigma
+
+    nu_min, nu_max = float(freq[0]), float(freq[-1])
+    nu_mid = min(nu_min * near_edge_ratio, nu_max)
+    if nu_mid <= nu_min * 1.001 or n_near_edge >= n_points - 2:
+        edges = np.geomspace(nu_min, nu_max, n_points)
+    else:
+        near = np.geomspace(nu_min, nu_mid, n_near_edge, endpoint=False)
+        edges = np.concatenate([near, np.geomspace(nu_mid, nu_max, n_points - n_near_edge)])
+
+    cumulative_area = np.zeros_like(freq)
+    cumulative_area[1:] = np.cumsum(0.5 * (sigma[1:] + sigma[:-1]) * np.diff(freq))
+    bounds = np.concatenate([[nu_min], 0.5 * (edges[:-1] + edges[1:]), [nu_max]])
+    widths = np.diff(bounds)
+    area_per_bin = np.diff(np.interp(bounds, freq, cumulative_area))
+    avg_sigma = np.where(widths > 0.0, area_per_bin / widths, sigma[0])
+    avg_sigma[0] = sigma[0]
+    return edges, np.maximum(avg_sigma, 0.0)
+
+
 def _pad_rows(rows: list[np.ndarray]) -> np.ndarray:
-    width = max(len(r) for r in rows)
-    return np.stack([np.concatenate([r, np.full(width - len(r), r[-1])]) for r in rows])
+    max_width = max(len(row) for row in rows)
+    return np.stack([np.concatenate([row, np.full(max_width - len(row), row[-1])]) for row in rows])
+
+
+def _safe_log10(values: np.ndarray) -> np.ndarray:
+    return np.log10(np.maximum(values, _MIN_POSITIVE_RATE))
 
 
 def _active_parents(recomb: adas.ADASRecombinationData):
@@ -65,65 +117,69 @@ def _active_parents(recomb: adas.ADASRecombinationData):
     active_ids = sorted(recomb.resolved.keys())
     if len(recomb.parents) == 0 or not active_ids:
         return [1], np.zeros(1), np.ones(1)
-    by_idx = recomb.parents.set_index("idx")
-    kept = [pid for pid in active_ids if pid in by_idx.index]
-    if not kept:
+    parents_by_idx = recomb.parents.set_index("idx")
+    kept_ids = [parent_id for parent_id in active_ids if parent_id in parents_by_idx.index]
+    if not kept_ids:
         return [1], np.zeros(1), np.ones(1)
-    e_ev = np.array([float(by_idx.loc[p, "energy_cm_inv"]) * _CM_INV_TO_EV for p in kept])
-    g_val = np.array([float(by_idx.loc[p, "twoJ"]) + 1.0 for p in kept])
-    return kept, e_ev, g_val
+    parent_energy_ev = np.array(
+        [float(parents_by_idx.loc[pid, "energy_cm_inv"]) * _CM_INV_TO_EV for pid in kept_ids]
+    )
+    parent_g = np.array([float(parents_by_idx.loc[pid, "twoJ"]) + 1.0 for pid in kept_ids])
+    return kept_ids, parent_energy_ev, parent_g
 
 
-def _csv_recomb_table(temps_k, alpha, src_idx, tgt_idx, scale) -> el.RecombinationTable:
+def _csv_recomb_table(
+    temps_k, alpha, source_indices, target_indices, scale
+) -> el.RecombinationTable:
     return el.RecombinationTable(
-        source_idx=jnp.asarray(src_idx, dtype=jnp.int64),
-        target_idx=jnp.asarray(tgt_idx, dtype=jnp.int64),
-        scale=jnp.asarray(scale),
-        group_of_channel=jnp.zeros((len(src_idx),), dtype=jnp.int64),
-        parent_energy_ev=jnp.zeros((1,)),
-        parent_g=jnp.ones((1,)),
-        log10_temperature_k=jnp.asarray(np.log10(temps_k)),
-        table=jnp.asarray(alpha[None, None, :]),
-        group_of_row=jnp.zeros((1,), dtype=jnp.int64),
+        source_idx=np.array(source_indices, int),
+        target_idx=np.array(target_indices, int),
+        scale=np.asarray(scale),
+        group_of_channel=np.zeros(len(source_indices), int),
+        parent_energy_ev=np.zeros(1),
+        parent_g=np.ones(1),
+        log10_temperature_k=np.log10(temps_k),
+        table=alpha[None, None, :],
+        group_of_row=np.zeros(1, int),
         n_groups=1,
         log_interpolation=False,
         is_dielectronic=False,
     )
 
 
-def _adas_total_table(recomb, src_idx, tgt_idx, *, is_dr: bool) -> el.RecombinationTable:
-    active_ids, p_e, p_g = _active_parents(recomb)
-    if recomb.totals is not None and all(
-        f"parent_{p}" in recomb.totals.columns for p in active_ids
-    ):
-        temps = recomb.totals["T"].to_numpy(dtype=float)
-        table = np.stack(
-            [
-                np.log10(np.maximum(recomb.totals[f"parent_{p}"].to_numpy(dtype=float), 1e-300))[
-                    None, :
-                ]
-                for p in active_ids
-            ]
-        )
-        group_of_row = np.zeros((1,), dtype=jnp.int64)
+def _adas_total_table(
+    recomb: adas.ADASRecombinationData, source_indices, target_indices, *, is_dielectronic: bool
+) -> el.RecombinationTable:
+    active_ids, parent_energy_ev, parent_g = _active_parents(recomb)
+    has_all_totals = recomb.totals is not None and all(
+        f"parent_{pid}" in recomb.totals.columns for pid in active_ids
+    )
+    if has_all_totals:
+        temps_k = recomb.totals["T"].to_numpy()
+        parent_rows = []
+        for parent_id in active_ids:
+            rates = recomb.totals[f"parent_{parent_id}"].to_numpy()
+            parent_rows.append(_safe_log10(rates)[None, :])
+        table = np.stack(parent_rows)
+        group_of_row = np.zeros(1, int)
     else:
-        temps = recomb.temperatures_k
-        table = np.stack([np.log10(np.maximum(recomb.resolved[p], 1e-300)) for p in active_ids])
-        group_of_row = np.zeros((table.shape[1],), dtype=jnp.int64)
+        temps_k = recomb.temperatures_k
+        table = np.stack([_safe_log10(recomb.resolved[pid]) for pid in active_ids])
+        group_of_row = np.zeros(table.shape[1], int)
 
     return el.RecombinationTable(
-        source_idx=jnp.asarray(src_idx, dtype=jnp.int64),
-        target_idx=jnp.asarray(tgt_idx, dtype=jnp.int64),
-        scale=jnp.ones((len(src_idx),)),
-        group_of_channel=jnp.zeros((len(src_idx),), dtype=jnp.int64),
-        parent_energy_ev=jnp.asarray(p_e),
-        parent_g=jnp.asarray(p_g),
-        log10_temperature_k=jnp.asarray(np.log10(temps)),
-        table=jnp.asarray(table),
-        group_of_row=jnp.asarray(group_of_row, dtype=jnp.int64),
+        source_idx=np.array(source_indices, int),
+        target_idx=np.array(target_indices, int),
+        scale=np.ones(len(source_indices)),
+        group_of_channel=np.zeros(len(source_indices), int),
+        parent_energy_ev=parent_energy_ev,
+        parent_g=parent_g,
+        log10_temperature_k=np.log10(temps_k),
+        table=table,
+        group_of_row=group_of_row,
         n_groups=1,
         log_interpolation=True,
-        is_dielectronic=is_dr,
+        is_dielectronic=is_dielectronic,
     )
 
 
@@ -135,438 +191,477 @@ def _crossmatch_adas_levels(
     max_diff_cm_inv: float = 8000.0,
 ) -> list[tuple[int, int]]:
     """Match bound ADAS levels (below IP) to ``adf04`` levels by ``(2J, parity, energy)``."""
-    bound = recomb_levels[recomb_levels["energy_cm_inv"] < max_energy_cm_inv]
-    used, matches = set(), []
-    for adf_i, row in adf04_levels.iterrows():
-        cands = bound[bound["twoJ"] == int(round(2.0 * float(row["J"])))]
+    bound_levels = recomb_levels[recomb_levels["energy_cm_inv"] < max_energy_cm_inv]
+    used_rows, matches = set(), []
+    for adf_idx, row in adf04_levels.iterrows():
+        candidates = bound_levels[bound_levels["twoJ"] == int(round(2.0 * float(row["J"])))]
         if row["parity"] is not None:
-            p_cands = cands[cands["parity"] == row["parity"]]
-            cands = p_cands if len(p_cands) > 0 else cands
-        if len(cands) == 0:
+            same_parity = candidates[candidates["parity"] == row["parity"]]
+            if len(same_parity) > 0:
+                candidates = same_parity
+        if len(candidates) == 0:
             continue
-        diffs = np.abs(cands["energy_cm_inv"].to_numpy(dtype=float) - float(row["energy_cm_inv"]))
-        for pos in np.argsort(diffs):
-            if diffs[pos] > max_diff_cm_inv:
+        energy_diffs = np.abs(
+            candidates["energy_cm_inv"].to_numpy() - float(row["energy_cm_inv"])
+        )
+        for pos in np.argsort(energy_diffs):
+            if energy_diffs[pos] > max_diff_cm_inv:
                 break
-            rec_row = int(cands.iloc[pos]["idx"]) - 1
-            if rec_row not in used:
-                used.add(rec_row)
-                matches.append((int(adf_i), rec_row))
+            recomb_row = int(candidates.iloc[pos]["idx"]) - 1
+            if recomb_row not in used_rows:
+                used_rows.add(recomb_row)
+                matches.append((int(adf_idx), recomb_row))
                 break
     return matches
 
 
 def _adas_resolved_and_tail(
-    recomb, matches, src_state: int, stage_off: int, tail_tgt: int, *, is_dr: bool
+    recomb: adas.ADASRecombinationData,
+    matches: list[tuple[int, int]],
+    source_state: int,
+    stage_offset: int,
+    tail_target: int,
+    *,
+    is_dielectronic: bool,
 ) -> tuple[el.RecombinationTable, el.RecombinationTail | None]:
-    active_ids, p_e, p_g = _active_parents(recomb)
-    temps = recomb.temperatures_k
-    targets = [adf_i + stage_off for adf_i, _ in matches]
-    rows = [rec_r for _, rec_r in matches]
-    table = np.stack(
-        [np.log10(np.maximum(recomb.resolved[p][rows, :], 1e-300)) for p in active_ids]
-    )
-    idx_arr = jnp.arange(len(targets), dtype=jnp.int64)
+    active_ids, parent_energy_ev, parent_g = _active_parents(recomb)
+    temps_k = recomb.temperatures_k
+    target_indices = [adf_idx + stage_offset for adf_idx, _ in matches]
+    matched_rows = [recomb_row for _, recomb_row in matches]
+    table = np.stack([_safe_log10(recomb.resolved[pid][matched_rows, :]) for pid in active_ids])
+    group_indices = np.arange(len(target_indices))
 
     resolved = el.RecombinationTable(
-        source_idx=jnp.full((len(targets),), src_state, dtype=jnp.int64),
-        target_idx=jnp.asarray(targets, dtype=jnp.int64),
-        scale=jnp.ones((len(targets),)),
-        group_of_channel=idx_arr,
-        parent_energy_ev=jnp.asarray(p_e),
-        parent_g=jnp.asarray(p_g),
-        log10_temperature_k=jnp.asarray(np.log10(temps)),
-        table=jnp.asarray(table),
-        group_of_row=idx_arr,
-        n_groups=len(targets),
+        source_idx=np.full(len(target_indices), source_state, int),
+        target_idx=np.array(target_indices, int),
+        scale=np.ones(len(target_indices)),
+        group_of_channel=group_indices,
+        parent_energy_ev=parent_energy_ev,
+        parent_g=parent_g,
+        log10_temperature_k=np.log10(temps_k),
+        table=table,
+        group_of_row=group_indices,
+        n_groups=len(target_indices),
         log_interpolation=True,
-        is_dielectronic=is_dr,
+        is_dielectronic=is_dielectronic,
     )
-    if recomb.totals is None or not all(f"parent_{p}" in recomb.totals.columns for p in active_ids):
+    has_all_totals = recomb.totals is not None and all(
+        f"parent_{pid}" in recomb.totals.columns for pid in active_ids
+    )
+    if not has_all_totals:
         return resolved, None
 
-    tot_t = recomb.totals["T"].to_numpy(dtype=float)
-    log_tot = np.stack(
-        [
-            np.log10(np.maximum(recomb.totals[f"parent_{p}"].to_numpy(dtype=float), 1e-300))
-            for p in active_ids
-        ]
-    )
+    total_temps_k = recomb.totals["T"].to_numpy()
+    total_rows = []
+    for parent_id in active_ids:
+        rates = recomb.totals[f"parent_{parent_id}"].to_numpy()
+        total_rows.append(_safe_log10(rates))
+
     tail = el.RecombinationTail(
-        source_idx=jnp.asarray([src_state], dtype=jnp.int64),
-        target_idx=jnp.asarray([tail_tgt], dtype=jnp.int64),
-        parent_energy_ev=jnp.asarray(p_e),
-        parent_g=jnp.asarray(p_g),
-        log10_temperature_total=jnp.asarray(np.log10(tot_t)),
-        log10_alpha_total=jnp.asarray(log_tot),
-        log10_temperature_res=jnp.asarray(np.log10(temps)),
-        log10_alpha_resolved=jnp.asarray(table),
+        source_idx=np.array([source_state], int),
+        target_idx=np.array([tail_target], int),
+        parent_energy_ev=parent_energy_ev,
+        parent_g=parent_g,
+        log10_temperature_total=np.log10(total_temps_k),
+        log10_alpha_total=np.stack(total_rows),
+        log10_temperature_res=np.log10(temps_k),
+        log10_alpha_resolved=table,
     )
     return resolved, tail
 
 
-def _load_levels(root: Path, cfg: dict, n_levels: int | None):
-    """Read ``adf04`` levels plus optional NIST energy and Einstein-A overrides."""
-    
-    adf04 = adas.read_adf04(root / cfg["adf04"])
-    cap = cfg.get("default_n_levels") if n_levels is None else n_levels
-    lvls = (adf04.levels.iloc[:cap] if cap is not None else adf04.levels).reset_index(drop=True)
-    g_arr = lvls["g"].to_numpy(dtype=float)
-    keys = [(str(c), float(j)) for c, j in zip(lvls["config"], lvls["J"], strict=True)]
+def _load_levels(root: Path, config: dict, n_levels: int | None):
+    """Read ``adf04`` levels and apply optional NIST energy and Einstein-A overrides."""
+    adf04 = adas.read_adf04(root / config["adf04"])
+    cap = config.get("default_n_levels") if n_levels is None else n_levels
+    levels = (adf04.levels.iloc[:cap] if cap is not None else adf04.levels).copy()
+    levels = levels.reset_index(drop=True)
 
-    if cfg.get("nist_levels"):
-        nl = adas.read_nist_levels_tsv(root / cfg["nist_levels"])
-        nist_e = {
-            (str(c), float(j)): float(e)
-            for c, j, e in zip(nl["config"], nl["J"], nl["energy_cm_inv"], strict=True)
-        }
-        e_cm = np.array([nist_e[k] for k in keys])
-    else:
-        e_cm = lvls["energy_cm_inv"].to_numpy(dtype=float)
-
-    nist_a = None
-    if cfg.get("nist_lines"):
-        nln = adas.read_nist_lines_csv(root / cfg["nist_lines"])
-        nist_a = {
-            ((str(lc), float(lj)), (str(uc), float(uj))): float(a)
-            for lc, lj, uc, uj, a in zip(
-                nln["lower_config"],
-                nln["lower_J"],
-                nln["upper_config"],
-                nln["upper_J"],
-                nln["einstein_a"],
+    if config.get("nist_levels"):
+        nist_levels = adas.read_nist_levels_tsv(root / config["nist_levels"])
+        nist_energy_map = {
+            (str(cfg), float(j_val)): float(energy)
+            for cfg, j_val, energy in zip(
+                nist_levels["config"],
+                nist_levels["J"],
+                nist_levels["energy_cm_inv"],
                 strict=True,
             )
         }
-    return adf04, lvls, e_cm, g_arr, keys, nist_a
+        levels["energy_cm_inv"] = [
+            nist_energy_map[(str(cfg), float(j_val))]
+            for cfg, j_val in zip(levels["config"], levels["J"], strict=True)
+        ]
+
+    nist_a_values = None
+    if config.get("nist_lines"):
+        nist_lines = adas.read_nist_lines_csv(root / config["nist_lines"])
+        nist_a_values = {
+            ((str(lo_cfg), float(lo_j)), (str(up_cfg), float(up_j))): float(a_val)
+            for lo_cfg, lo_j, up_cfg, up_j, a_val in zip(
+                nist_lines["lower_config"],
+                nist_lines["lower_J"],
+                nist_lines["upper_config"],
+                nist_lines["upper_J"],
+                nist_lines["einstein_a"],
+                strict=True,
+            )
+        }
+    return adf04, levels, nist_a_values
 
 
-def _build_stage_layout(symbol: str, cfg: dict, lvls: pd.DataFrame, e_cm: np.ndarray, g_arr):
+def _build_stage_layout(symbol: str, config: dict, levels: pd.DataFrame) -> dict:
     """Concatenate ascending ion stages around the resolved ``adf04`` stage."""
-    
-    ips = tuple(cfg["ion_energies_ev"])
-    n_stages = len(ips) + 1
-    res_stage = cfg.get("resolved_stage", 1)
-    stage_names = tuple(f"{symbol} {_ROMAN[q]}" for q in range(n_stages))
-    stage_lbl = stage_names[res_stage]
-    e_ev = e_cm * _CM_INV_TO_EV
+    ion_energies_ev = tuple(config["ion_energies_ev"])
+    n_stages = len(ion_energies_ev) + 1
+    resolved_stage = config.get("resolved_stage", 1)
+    stage_names = tuple(f"{symbol} {_ROMAN[charge]}" for charge in range(n_stages))
+    stage_label = stage_names[resolved_stage]
+    resolved_energy_ev = levels["energy_cm_inv"].to_numpy() * _CM_INV_TO_EV
+    resolved_g = levels["g"].to_numpy()
 
-    if cfg.get("nist_levels"):
-        res_names = [
-            f"{stage_lbl} {c} {int(m)}{_L_LETTERS[int(lv)]}{'*' if int(lv) % 2 else ''} "
-            f"{Fraction(float(j)).limit_denominator()}"
-            for c, m, lv, j in zip(
-                lvls["config"], lvls["spin_mult"], lvls["L"], lvls["J"], strict=True
+    if config.get("nist_levels"):
+        resolved_names = [
+            f"{stage_label} {cfg} {int(mult)}{_L_LETTERS[int(orb_l)]}"
+            f"{'*' if int(orb_l) % 2 else ''} {Fraction(float(j_val)).limit_denominator()}"
+            for cfg, mult, orb_l, j_val in zip(
+                levels["config"], levels["spin_mult"], levels["L"], levels["J"], strict=True
             )
         ]
     else:
-        res_names = [f"{stage_lbl} {r['config']} J={r['J']}" for _, r in lvls.iterrows()]
+        resolved_names = [
+            f"{stage_label} {row['config']} J={row['J']}" for _, row in levels.iterrows()
+        ]
 
-    offsets, state_names, stage_of_state, e_parts, g_parts = [0], [], [], [], []
-    for k in range(n_stages):
-        if k == res_stage:
-            state_names.extend(res_names)
-            stage_of_state.extend([k] * len(g_arr))
-            e_parts.append(e_ev)
-            g_parts.append(g_arr)
-            offsets.append(offsets[-1] + len(g_arr))
+    offsets, state_names, stage_of_state, energy_parts, g_parts = [0], [], [], [], []
+    for stage_idx in range(n_stages):
+        if stage_idx == resolved_stage:
+            state_names.extend(resolved_names)
+            stage_of_state.extend([stage_idx] * len(levels))
+            energy_parts.append(resolved_energy_ev)
+            g_parts.append(resolved_g)
+            offsets.append(offsets[-1] + len(levels))
         else:
-            state_names.append(f"{stage_names[k]} ground")
-            stage_of_state.append(k)
-            e_parts.append(np.array([0.0]))
+            state_names.append(f"{stage_names[stage_idx]} ground")
+            stage_of_state.append(stage_idx)
+            energy_parts.append(np.array([0.0]))
             g_parts.append(np.array([1.0]))
             offsets.append(offsets[-1] + 1)
 
+    next_stage_idx = offsets[resolved_stage + 1] if resolved_stage + 1 < n_stages else None
     return {
-        "ips": ips,
+        "ion_energies_ev": ion_energies_ev,
         "n_stages": n_stages,
-        "res_stage": res_stage,
+        "resolved_stage": resolved_stage,
+        "resolved_offset": offsets[resolved_stage],
+        "next_stage_idx": next_stage_idx,
         "stage_names": stage_names,
         "offsets": offsets,
         "state_names": tuple(state_names),
         "stage_of_state": stage_of_state,
-        "energy_ev": np.concatenate(e_parts),
-        "g_arr": np.concatenate(g_parts),
+        "energy_ev": np.concatenate(energy_parts),
+        "statistical_weight": np.concatenate(g_parts),
         "stage_states": [list(range(offsets[k], offsets[k + 1])) for k in range(n_stages)],
     }
 
 
 def _build_lines_and_collisions(
     adf04: adas.ADF04Data,
-    lvls: pd.DataFrame,
-    e_cm: np.ndarray,
-    g_arr: np.ndarray,
-    keys: list,
-    nist_a: dict | None,
+    levels: pd.DataFrame,
+    stage_offset: int,
+    nist_a_values: dict | None,
     *,
-    offset: int,
-    deduplicate: bool,
-    a_values: str,
+    a_values_mode: str,
     include_forbidden: bool,
 ) -> tuple[el.LineList, el.CollisionList]:
     """Build bound-bound ``LineList`` and tabulated ``CollisionList`` from ``adf04``."""
-    
-    n_lvl = len(lvls)
-    parities = lvls["L"].to_numpy(dtype=int) % 2
-    j_vals = lvls["J"].to_numpy(dtype=float)
+    n_levels = len(levels)
+    energy_cm_inv = levels["energy_cm_inv"].to_numpy()
+    weights_g = levels["g"].to_numpy()
+    parities = levels["L"].to_numpy(int) % 2
+    j_values = levels["J"].to_numpy()
+    level_keys = [
+        (str(cfg), float(j_val)) for cfg, j_val in zip(levels["config"], levels["J"], strict=True)
+    ]
 
-    if deduplicate:
-        pair_ups, pair_a = {}, {}
-        for i in range(len(adf04.upper_idx)):
-            lo, up = int(adf04.lower_idx[i]), int(adf04.upper_idx[i])
-            if lo < n_lvl and up < n_lvl:
-                pair_ups[(lo, up)] = adf04.upsilon[i]
-                if adf04.einstein_a[i] > 0.0:
-                    pair_a[(lo, up)] = float(adf04.einstein_a[i])
-        trans = [((lo, up), pair_a.get((lo, up), 0.0), ups) for (lo, up), ups in pair_ups.items()]
-    else:
-        trans = [
-            (
-                (int(adf04.lower_idx[i]), int(adf04.upper_idx[i])),
-                float(adf04.einstein_a[i]),
-                adf04.upsilon[i],
-            )
-            for i in range(len(adf04.upper_idx))
-            if int(adf04.lower_idx[i]) < n_lvl and int(adf04.upper_idx[i]) < n_lvl
-        ]
+    # Deduplicate transitions keeping the last row (avoids double-counting duplicate adf04 rows)
+    pair_upsilon, pair_einstein_a = {}, {}
+    for row_idx in range(len(adf04.upper_idx)):
+        low_idx = int(adf04.lower_idx[row_idx])
+        up_idx = int(adf04.upper_idx[row_idx])
+        if low_idx < n_levels and up_idx < n_levels:
+            pair_upsilon[(low_idx, up_idx)] = adf04.upsilon[row_idx]
+            if adf04.einstein_a[row_idx] > 0.0:
+                pair_einstein_a[(low_idx, up_idx)] = float(adf04.einstein_a[row_idx])
 
-    line_lo, line_up, line_a, line_f, line_wl = [], [], [], [], []
-    col_lo, col_up, col_ups = [], [], []
-    for (lo, up), a_m24, ups in trans:
-        col_lo.append(lo + offset)
-        col_up.append(up + offset)
-        col_ups.append(ups)
-        de_cm = e_cm[up] - e_cm[lo]
-        if de_cm <= 0.0:
+    line_lower, line_upper, line_a, line_f, line_wavelength = [], [], [], [], []
+    coll_lower, coll_upper, coll_upsilon = [], [], []
+
+    for (low_idx, up_idx), upsilon_row in pair_upsilon.items():
+        coll_lower.append(low_idx + stage_offset)
+        coll_upper.append(up_idx + stage_offset)
+        coll_upsilon.append(upsilon_row)
+
+        delta_e_cm = energy_cm_inv[up_idx] - energy_cm_inv[low_idx]
+        if delta_e_cm <= 0.0:
             continue
-        a_nist = nist_a.get((keys[lo], keys[up])) if nist_a else None
-        if a_values == "nist-override":
-            a_use = a_nist if a_nist is not None else a_m24
-        elif a_values == "m24":
-            a_use = a_m24
-        elif a_values == "nist-only":
-            a_use = a_nist or 0.0
+        a_adf04 = pair_einstein_a.get((low_idx, up_idx), 0.0)
+        a_nist = (
+            nist_a_values.get((level_keys[low_idx], level_keys[up_idx])) if nist_a_values else None
+        )
+        if a_values_mode == "nist-override":
+            a_chosen = a_nist if a_nist is not None else a_adf04
+        elif a_values_mode == "m24":
+            a_chosen = a_adf04
+        elif a_values_mode == "nist-only":
+            a_chosen = a_nist or 0.0
         else:
-            raise ValueError(f"Unknown a_values mode: {a_values!r}")
-        is_e1 = (parities[up] != parities[lo]) and (abs(j_vals[up] - j_vals[lo]) <= 1.0)
-        if a_use > 0.0 and (include_forbidden or is_e1):
-            wl_ang = 1.0e8 / de_cm
-            line_lo.append(lo + offset)
-            line_up.append(up + offset)
-            line_a.append(a_use)
-            line_f.append(1.4991938e-16 * (g_arr[up] / g_arr[lo]) * (wl_ang**2) * a_use)
-            line_wl.append(wl_ang)
+            raise ValueError(f"Unknown a_values mode: {a_values_mode!r}")
+
+        is_e1 = (parities[up_idx] != parities[low_idx]) and (
+            abs(j_values[up_idx] - j_values[low_idx]) <= 1.0
+        )
+        if a_chosen > 0.0 and (include_forbidden or is_e1):
+            wavelength_ang = 1.0e8 / delta_e_cm
+            f_lu = (
+                1.4991938e-16
+                * (weights_g[up_idx] / weights_g[low_idx])
+                * (wavelength_ang**2)
+                * a_chosen
+            )
+            line_lower.append(low_idx + stage_offset)
+            line_upper.append(up_idx + stage_offset)
+            line_a.append(a_chosen)
+            line_f.append(f_lu)
+            line_wavelength.append(wavelength_ang)
 
     lines = el.LineList(
-        jnp.asarray(line_lo, dtype=jnp.int64),
-        jnp.asarray(line_up, dtype=jnp.int64),
-        jnp.asarray(line_a),
-        jnp.asarray(line_f),
-        jnp.asarray(line_wl),
+        lower_idx=np.array(line_lower, int),
+        upper_idx=np.array(line_upper, int),
+        einstein_a_s1=np.array(line_a),
+        oscillator_strength=np.array(line_f),
+        wavelength_angstrom=np.array(line_wavelength),
     )
-    collisions = el.CollisionList.from_tabulated(
-        col_lo, col_up, adf04.temperatures_k, np.vstack(col_ups)
+    collisions = el.CollisionList(
+        lower_idx=np.array(coll_lower, int),
+        upper_idx=np.array(coll_upper, int),
+        temperatures_k=adf04.temperatures_k,
+        upsilon=np.vstack(coll_upsilon),
     )
     return lines, collisions
 
 
 def _match_rmatrix_pi(
-    lvls: pd.DataFrame,
-    e_cm: np.ndarray,
-    ip_cm: float,
+    levels: pd.DataFrame,
+    ip_cm_inv: float,
     blocks: list[adas.PhotoionizationBlock],
-    *,
     bridge: pd.DataFrame | None,
+    *,
     threshold_mode: str,
     n_points: int,
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """Map Belfast R-matrix PI blocks onto ``adf04`` levels (bridged or direct)."""
-    
-    matched, used = {}, set()
-    by_idx = bridge.set_index("idx") if bridge is not None else None
+    energy_cm_inv = levels["energy_cm_inv"].to_numpy()
+    matched, used_levels = {}, set()
+    bridge_by_idx = bridge.set_index("idx") if bridge is not None else None
 
-    for blk in blocks:
-        if by_idx is not None:
-            if blk.index not in by_idx.index:
+    for block in blocks:
+        if bridge_by_idx is not None:
+            if block.index not in bridge_by_idx.index:
                 continue
-            b = by_idx.loc[blk.index]
-            cands = lvls[np.isclose(lvls["J"].to_numpy(dtype=float), float(b["twoJ"]) / 2.0)]
-            p_cands = cands[cands["parity"] == int(b["parity"])]
-            cands = p_cands if len(p_cands) > 0 else cands
-            if len(cands) == 0:
+            bridge_row = bridge_by_idx.loc[block.index]
+            candidates = levels[np.isclose(levels["J"].to_numpy(), float(bridge_row["twoJ"]) / 2.0)]
+            same_parity = candidates[candidates["parity"] == int(bridge_row["parity"])]
+            if len(same_parity) > 0:
+                candidates = same_parity
+            if len(candidates) == 0:
                 continue
-            diffs = np.abs(cands["energy_cm_inv"].to_numpy(dtype=float) - float(b["energy_cm_inv"]))
-            chosen = next(
-                (
-                    int(cands.index[p])
-                    for p in np.argsort(diffs)
-                    if diffs[p] <= 2000.0 and int(cands.index[p]) not in used
-                ),
-                None,
+            energy_diffs = np.abs(
+                candidates["energy_cm_inv"].to_numpy() - float(bridge_row["energy_cm_inv"])
             )
-            if chosen is None:
+            chosen_level = None
+            for pos in np.argsort(energy_diffs):
+                if energy_diffs[pos] > 2000.0:
+                    break
+                candidate_idx = int(candidates.index[pos])
+                if candidate_idx not in used_levels:
+                    chosen_level = candidate_idx
+                    break
+            if chosen_level is None:
                 continue
-            e_ryd = blk.energy_ryd.copy()
+            energy_ryd = block.energy_ryd.copy()
         else:
-            cands = lvls[(lvls["L"] == blk.orbital_l) & (lvls["J"] == blk.j_value)]
-            if len(cands) == 0:
+            candidates = levels[(levels["L"] == block.orbital_l) & (levels["J"] == block.j_value)]
+            if len(candidates) == 0:
                 continue
-            idx = cands.index.to_numpy()
-            nist_ryd = (ip_cm - e_cm[idx]) / _RYDBERG_CM_INV
-            best = int(np.argmin(np.abs(nist_ryd - blk.threshold_ryd)))
-            if abs(nist_ryd[best] - blk.threshold_ryd) > 3.0e-3:
+            candidate_indices = candidates.index.to_numpy()
+            nist_threshold_ryd = (ip_cm_inv - energy_cm_inv[candidate_indices]) / _RYDBERG_CM_INV
+            best_pos = int(np.argmin(np.abs(nist_threshold_ryd - block.threshold_ryd)))
+            if abs(nist_threshold_ryd[best_pos] - block.threshold_ryd) > 3.0e-3:
                 continue
-            chosen = int(idx[best])
-            e_ryd = blk.energy_ryd.copy()
+            chosen_level = int(candidate_indices[best_pos])
+            energy_ryd = block.energy_ryd.copy()
             if threshold_mode == "shift":
-                e_ryd -= e_ryd[0] - nist_ryd[best]
+                energy_ryd -= energy_ryd[0] - nist_threshold_ryd[best_pos]
             elif threshold_mode == "rescale":
-                e_ryd *= 8.107e-1 / 8.608e-1
+                energy_ryd *= 8.107e-1 / 8.608e-1
             elif threshold_mode != "none":
                 raise ValueError(f"Unknown pi_threshold_mode: {threshold_mode!r}")
 
-        used.add(chosen)
-        matched[chosen] = el.rebin_photoionization(
-            e_ryd * _RYDBERG_EV * _HZ_PER_EV, blk.sigma_mb * _MBARN_TO_CM2, n_points=n_points
+        used_levels.add(chosen_level)
+        matched[chosen_level] = rebin_photoionization(
+            energy_ryd * _RYDBERG_EV * _HZ_PER_EV, block.sigma_mb * _MBARN_TO_CM2, n_points=n_points
         )
     return matched
 
 
 def _build_photoionization(
     root: Path,
-    cfg: dict,
-    lvls: pd.DataFrame,
-    e_cm: np.ndarray,
-    ip_ev: float,
+    config: dict,
+    levels: pd.DataFrame,
+    layout: dict,
     *,
-    res_stage: int,
-    offset: int,
-    nxt_idx: int | None,
     mode: str,
     threshold_mode: str,
     n_points: int,
 ) -> tuple[el.PhotoionizationTable | None, tuple[int, int, int, float | None]]:
     """Build Belfast R-matrix + optional Kramers hydrogenic photoionization table."""
-    
-    e_ev = e_cm * _CM_INV_TO_EV
-    thr_ev = ip_ev - e_ev
+    resolved_stage = layout["resolved_stage"]
+    stage_offset = layout["resolved_offset"]
+    next_stage_idx = layout["next_stage_idx"]
+    ip_ev = layout["ion_energies_ev"][resolved_stage]
+    energy_ev = levels["energy_cm_inv"].to_numpy() * _CM_INV_TO_EV
+    thresholds_ev = ip_ev - energy_ev
+
     matched_pi = {}
-    if "tabulated" in mode and cfg.get("pi_file"):
-        blocks = adas.read_photoion_cross_sections(root / cfg["pi_file"])
-        if cfg.get("pi_max_blocks") is not None:
-            blocks = blocks[: cfg["pi_max_blocks"]]
-        bridge = adas.read_ener_bridge(root / cfg["pi_bridge"]) if cfg.get("pi_bridge") else None
+    if "tabulated" in mode and config.get("pi_file"):
+        blocks = adas.read_photoion_cross_sections(root / config["pi_file"])
+        if config.get("pi_max_blocks") is not None:
+            blocks = blocks[: config["pi_max_blocks"]]
+        bridge = (
+            adas.read_ener_bridge(root / config["pi_bridge"]) if config.get("pi_bridge") else None
+        )
         matched_pi = _match_rmatrix_pi(
-            lvls,
-            e_cm,
+            levels,
             ip_ev / _CM_INV_TO_EV,
             blocks,
-            bridge=bridge,
+            bridge,
             threshold_mode=threshold_mode,
             n_points=n_points,
         )
 
-    pi_lo, pi_thr, pi_f, pi_s = [], [], [], []
-    n_tab = n_hyd = n_miss = 0
-    low_miss = None
-    for i in range(len(lvls)):
-        if i in matched_pi and mode in ("tabulated", "tabulated+hydrogenic"):
-            freq, sig = matched_pi[i]
-            n_tab += 1
+    lower_indices, route_thresholds, freq_rows, sigma_rows = [], [], [], []
+    n_tabulated = n_hydrogenic = n_missing = 0
+    lowest_missing_ev = None
+
+    for level_idx in range(len(levels)):
+        if level_idx in matched_pi and mode in ("tabulated", "tabulated+hydrogenic"):
+            freq_hz, sigma_cm2 = matched_pi[level_idx]
+            n_tabulated += 1
         elif mode in ("tabulated+hydrogenic", "hydrogenic"):
-            freq, sig = el.hydrogenic_photoionization(
-                float(thr_ev[i]), float(res_stage + 1), n_points=min(n_points, 200)
+            freq_hz, sigma_cm2 = el.hydrogenic_photoionization(
+                float(thresholds_ev[level_idx]),
+                float(resolved_stage + 1),
+                n_points=min(n_points, 200),
             )
-            n_hyd += 1
+            n_hydrogenic += 1
         else:
-            n_miss += 1
-            low_miss = float(e_ev[i]) if low_miss is None else low_miss
+            n_missing += 1
+            if lowest_missing_ev is None:
+                lowest_missing_ev = float(energy_ev[level_idx])
             continue
-        pi_lo.append(i + offset)
-        pi_thr.append(float(thr_ev[i]))
-        pi_f.append(freq)
-        pi_s.append(sig)
+        lower_indices.append(level_idx + stage_offset)
+        route_thresholds.append(float(thresholds_ev[level_idx]))
+        freq_rows.append(freq_hz)
+        sigma_rows.append(sigma_cm2)
 
     table = (
         el.PhotoionizationTable(
-            jnp.asarray(pi_lo, dtype=jnp.int64),
-            jnp.full((len(pi_lo),), nxt_idx, dtype=jnp.int64),
-            jnp.asarray(pi_thr),
-            jnp.asarray(_pad_rows(pi_f)),
-            jnp.asarray(_pad_rows(pi_s)),
+            lower_idx=np.array(lower_indices, int),
+            upper_idx=np.full(len(lower_indices), next_stage_idx, int),
+            threshold_ev=np.array(route_thresholds),
+            frequency_hz=_pad_rows(freq_rows),
+            sigma_cm2=_pad_rows(sigma_rows),
             use_milne_rr=False,
         )
-        if pi_lo and nxt_idx is not None
+        if lower_indices and next_stage_idx is not None
         else None
     )
-    return table, (n_tab, n_hyd, n_miss, low_miss)
+    return table, (n_tabulated, n_hydrogenic, n_missing, lowest_missing_ev)
 
 
 def _build_collisional_ionization(
-    root: Path,
-    cfg: dict,
-    lvls: pd.DataFrame,
-    thr_ev: np.ndarray,
-    *,
-    offset: int,
-    nxt_idx: int | None,
-    mode: str,
+    root: Path, config: dict, levels: pd.DataFrame, layout: dict, *, mode: str
 ) -> el.CollisionalIonizationTable | None:
     """Build Ballance DW-CA ``caxout`` + Lotz (1968) collisional ionization table."""
-    
-    if mode == "none" or nxt_idx is None:
+    next_stage_idx = layout["next_stage_idx"]
+    if mode == "none" or next_stage_idx is None:
         return None
-    ci_dir = (root / cfg["ci_dir"]) if cfg.get("ci_dir") else None
-    ci_lo, ci_e, ci_s = [], [], []
-    for i in range(len(lvls)):
-        cax = (ci_dir / f"caxout.{lvls.loc[i, 'config']}") if ci_dir else None
+
+    stage_offset = layout["resolved_offset"]
+    ip_ev = layout["ion_energies_ev"][layout["resolved_stage"]]
+    thresholds_ev = ip_ev - levels["energy_cm_inv"].to_numpy() * _CM_INV_TO_EV
+    ci_dir = (root / config["ci_dir"]) if config.get("ci_dir") else None
+
+    lower_indices, energy_rows, sigma_rows = [], [], []
+    for level_idx in range(len(levels)):
+        caxout_path = (ci_dir / f"caxout.{levels.loc[level_idx, 'config']}") if ci_dir else None
         if mode == "legacy":
-            if cax is None or not cax.is_file():
+            if caxout_path is None or not caxout_path.is_file():
                 continue
-            ee, ss = adas.read_ballance_caxout(cax, 10.93, start_at_threshold=False)
-        elif mode == "tabulated+lotz" and cax is not None and cax.is_file():
-            ee, ss = adas.read_ballance_caxout(cax, float(thr_ev[i]), start_at_threshold=True)
+            energy_ev, sigma_cm2 = adas.read_ballance_caxout(
+                caxout_path, 10.93, start_at_threshold=False
+            )
+        elif mode == "tabulated+lotz" and caxout_path is not None and caxout_path.is_file():
+            energy_ev, sigma_cm2 = adas.read_ballance_caxout(
+                caxout_path, float(thresholds_ev[level_idx]), start_at_threshold=True
+            )
         elif mode in ("tabulated+lotz", "lotz"):
-            ee, ss = el.lotz_collisional_ionization(float(thr_ev[i]))
+            energy_ev, sigma_cm2 = el.lotz_collisional_ionization(float(thresholds_ev[level_idx]))
         else:
             raise ValueError(f"Unknown collisional_ionization mode: {mode!r}")
-        ci_lo.append(i + offset)
-        ci_e.append(ee)
-        ci_s.append(ss)
-    return (
-        el.CollisionalIonizationTable.from_sigma(
-            ci_lo, [nxt_idx] * len(ci_lo), _pad_rows(ci_e), _pad_rows(ci_s)
-        )
-        if ci_lo
-        else None
+        lower_indices.append(level_idx + stage_offset)
+        energy_rows.append(energy_ev)
+        sigma_rows.append(sigma_cm2)
+
+    if not lower_indices:
+        return None
+    return el.CollisionalIonizationTable(
+        sigma_lower_idx=np.array(lower_indices, int),
+        sigma_upper_idx=np.full(len(lower_indices), next_stage_idx, int),
+        sigma_energy_ev=_pad_rows(energy_rows),
+        sigma_cm2=_pad_rows(sigma_rows),
     )
 
 
 def _build_recombination(
     root: Path,
-    cfg: dict,
-    lvls: pd.DataFrame,
-    g_arr: np.ndarray,
-    ip_cm: float,
+    config: dict,
+    levels: pd.DataFrame,
     layout: dict,
     *,
     mode: str | None,
     tail_target: str,
 ) -> tuple[tuple[el.RecombinationTable, ...], tuple[el.RecombinationTail, ...], list[str], str]:
     """Build CSV and ADAS ``adf09``/``adf48`` recombination tables and high-n tails."""
-    
     offsets, stage_states = layout["offsets"], layout["stage_states"]
-    res_stage = layout["res_stage"]
-    off = offsets[res_stage]
-    nxt_idx = offsets[res_stage + 1] if res_stage + 1 < layout["n_stages"] else None
+    resolved_stage = layout["resolved_stage"]
+    stage_offset = layout["resolved_offset"]
+    next_stage_idx = layout["next_stage_idx"]
+    ip_cm_inv = layout["ion_energies_ev"][resolved_stage] / _CM_INV_TO_EV
+    weights_g = levels["g"].to_numpy()
 
     tables, tails, notes = [], [], []
-    for kind, src_k, tgt_k, rel_path, extra in cfg.get("recomb_other", ()):
-        src_s = stage_states[src_k]
-        tgt_s = [offsets[tgt_k]] * len(src_s)
+    for kind, src_stage, tgt_stage, rel_path, extra in config.get("recomb_other", ()):
+        source_states = stage_states[src_stage]
+        target_states = [offsets[tgt_stage]] * len(source_states)
         if kind == "csv":
-            t_k, a_k = adas.read_recombination_csv(root / rel_path, rate_column=extra)
-            tables.append(_csv_recomb_table(t_k, a_k, src_s, tgt_s, np.ones(len(src_s))))
+            temps_k, alpha = adas.read_recombination_csv(root / rel_path, rate_column=extra)
+            tables.append(
+                _csv_recomb_table(
+                    temps_k, alpha, source_states, target_states, np.ones(len(source_states))
+                )
+            )
         else:
             parsed = adas.read_adas_recomb(root / rel_path)
             if len(parsed.resolved) < parsed.n_initial_parents:
@@ -574,25 +669,36 @@ def _build_recombination(
                     f"{Path(rel_path).name} truncated "
                     f"({len(parsed.resolved)}/{parsed.n_initial_parents} parents)"
                 )
-            tables.append(_adas_total_table(parsed, src_s, tgt_s, is_dr=extra))
+            tables.append(
+                _adas_total_table(parsed, source_states, target_states, is_dielectronic=extra)
+            )
 
-    rec_mode = mode or cfg.get("default_recomb_mode", "none")
-    if nxt_idx is not None and rec_mode != "none":
+    rec_mode = mode or config.get("default_recomb_mode", "none")
+    if next_stage_idx is not None and rec_mode != "none":
         if rec_mode in ("total_g", "ground"):
-            rel_path, col_idx = cfg["recomb_resolved_csv"]
-            t_r, a_r = adas.read_recombination_csv(root / rel_path, rate_column=col_idx)
-            tgts = stage_states[res_stage] if rec_mode == "total_g" else [off]
-            w = (g_arr / np.sum(g_arr)) if rec_mode == "total_g" else np.ones(1)
-            tables.append(_csv_recomb_table(t_r, a_r, [nxt_idx] * len(tgts), tgts, w))
+            rel_path, rate_column = config["recomb_resolved_csv"]
+            temps_k, alpha = adas.read_recombination_csv(root / rel_path, rate_column=rate_column)
+            targets = stage_states[resolved_stage] if rec_mode == "total_g" else [stage_offset]
+            weights = (weights_g / np.sum(weights_g)) if rec_mode == "total_g" else np.ones(1)
+            tables.append(
+                _csv_recomb_table(temps_k, alpha, [next_stage_idx] * len(targets), targets, weights)
+            )
         elif rec_mode == "adas_resolved":
-            tail_idx = off if tail_target == "ground" else (off + len(lvls) - 1)
-            for rel_path, is_dr in cfg.get("recomb_resolved_adas", ()):
+            tail_idx = stage_offset if tail_target == "ground" else (stage_offset + len(levels) - 1)
+            for rel_path, is_dielectronic in config.get("recomb_resolved_adas", ()):
                 parsed = adas.read_adas_recomb(root / rel_path)
-                matches = _crossmatch_adas_levels(lvls, parsed.levels, max_energy_cm_inv=ip_cm)
-                tbl, tail = _adas_resolved_and_tail(
-                    parsed, matches, nxt_idx, off, tail_idx, is_dr=is_dr
+                matches = _crossmatch_adas_levels(
+                    levels, parsed.levels, max_energy_cm_inv=ip_cm_inv
                 )
-                tables.append(tbl)
+                table, tail = _adas_resolved_and_tail(
+                    parsed,
+                    matches,
+                    next_stage_idx,
+                    stage_offset,
+                    tail_idx,
+                    is_dielectronic=is_dielectronic,
+                )
+                tables.append(table)
                 if tail is not None:
                     tails.append(tail)
         else:
@@ -601,17 +707,21 @@ def _build_recombination(
     return tuple(tables), tuple(tails), notes, rec_mode
 
 
-def _build_nonthermal(cfg: dict, layout: dict) -> el.NonThermalTable | None:
-    work = cfg.get("work_per_ion_ev")
-    if not work:
+def _build_nonthermal(config: dict, layout: dict) -> el.NonThermalTable | None:
+    work_per_ion = config.get("work_per_ion_ev")
+    if not work_per_ion:
         return None
-    nt_lo, nt_up, nt_w = [], [], []
-    for k in range(layout["n_stages"] - 1):
-        states_k = layout["stage_states"][k]
-        nt_lo.extend(states_k)
-        nt_up.extend([layout["offsets"][k + 1]] * len(states_k))
-        nt_w.extend([work[k]] * len(states_k))
-    return el.NonThermalTable(jnp.asarray(nt_lo), jnp.asarray(nt_up), jnp.asarray(nt_w))
+    lower_indices, upper_indices, work_values = [], [], []
+    for stage_idx in range(layout["n_stages"] - 1):
+        states = layout["stage_states"][stage_idx]
+        lower_indices.extend(states)
+        upper_indices.extend([layout["offsets"][stage_idx + 1]] * len(states))
+        work_values.extend([work_per_ion[stage_idx]] * len(states))
+    return el.NonThermalTable(
+        lower_idx=np.array(lower_indices, int),
+        upper_idx=np.array(upper_indices, int),
+        work_per_ion_ev=np.array(work_values),
+    )
 
 
 def load_rprocess_element(
@@ -630,108 +740,86 @@ def load_rprocess_element(
     species_toml: str | Path | None = None,
     species_config: dict | None = None,
 ) -> el.Element:
-    """Build a multi-ion r-process :class:`Element` from ``rprocess_species.toml``.
-
-    Parameters
-    ----------
-    symbol : `str`
-        Element symbol present in ``rprocess_species.toml`` (e.g. ``"Sr"``, ``"Y"``).
-    data_dir : `str`, `pathlib.Path`, or `None`, optional
-        Path to ``kilonovae/atomic_data``; auto-resolved if omitted.
-    n_levels : `int` or `None`, optional
-        Optional cap on resolved ``adf04`` levels (defaults to species TOML).
-    a_values : ``{"nist-override", "m24", "nist-only"}``, optional
-        Source of radiative A-values when a NIST line table is configured.
-    photoionization : ``{"tabulated+hydrogenic", "tabulated", "hydrogenic", "none"}``
-        Photoionization source; defaults to R-matrix blocks + Kramers fill.
-    pi_threshold_mode : ``{"shift", "rescale", "none"}``, optional
-        Threshold alignment for unbridged R-matrix blocks (default ``"shift"``).
-    n_pi_points : `int`, optional
-        Target frequency nodes per PI route after rebinning (default 500).
-    collisional_ionization : ``{"tabulated+lotz", "lotz", "legacy", "none"}``
-        Collisional ionization source (Ballance ``caxout`` + Lotz 1968 default).
-    recombination_mode : ``{"total_g", "ground", "adas_resolved", "none"}`` or `None`
-        How the ion above the resolved stage recombines into resolved levels.
-    tail_target : ``{"ground", "highest"}``, optional
-        Target level receiving the ADAS high-n cascade tail.
-    include_forbidden : `bool`, optional
-        If ``False``, drop parity-conserving / non-E1 transitions.
-    species_toml : `str`, `pathlib.Path`, or `None`, optional
-        Optional custom TOML registry path replacing the bundled one.
-    species_config : `dict` or `None`, optional
-        Optional inline species config dict overriding the TOML entry.
-    """
-
-    cfg = (
+    """Build a multi-ion r-process :class:`Element` from ``rprocess_config.toml``."""
+    config = (
         species_config
         if species_config is not None
         else load_species_registry(species_toml)[symbol]
     )
     root = resolve_rprocess_data_dir(data_dir)
 
-    adf04, lvls, e_cm, g_arr, keys, nist_a = _load_levels(root, cfg, n_levels)
-    layout = _build_stage_layout(symbol, cfg, lvls, e_cm, g_arr)
-    res_stage = layout["res_stage"]
-    off = layout["offsets"][res_stage]
-    nxt_idx = layout["offsets"][res_stage + 1] if res_stage + 1 < layout["n_stages"] else None
-    ip_ev = layout["ips"][res_stage]
+    adf04, levels, nist_a_values = _load_levels(root, config, n_levels)
+    layout = _build_stage_layout(symbol, config, levels)
+    resolved_stage = layout["resolved_stage"]
 
     lines, collisions = _build_lines_and_collisions(
-        adf04, lvls, e_cm, g_arr, keys, nist_a, offset=off, deduplicate=bool(cfg.get("deduplicate", False)),
-        a_values=a_values, include_forbidden=include_forbidden,
+        adf04,
+        levels,
+        layout["resolved_offset"],
+        nist_a_values,
+        a_values_mode=a_values,
+        include_forbidden=include_forbidden,
     )
-    pi_table, (n_pi_tab, n_pi_hyd, n_pi_miss, low_miss) = _build_photoionization(
-        root, cfg, lvls, e_cm, ip_ev, res_stage=res_stage,
-        offset=off, nxt_idx=nxt_idx, mode=photoionization, threshold_mode=pi_threshold_mode, n_points=n_pi_points,
+    pi_table, (n_pi_tab, n_pi_hyd, n_pi_miss, lowest_missing_ev) = _build_photoionization(
+        root,
+        config,
+        levels,
+        layout,
+        mode=photoionization,
+        threshold_mode=pi_threshold_mode,
+        n_points=n_pi_points,
     )
     ci_table = _build_collisional_ionization(
-        root, cfg, lvls, ip_ev - e_cm * _CM_INV_TO_EV, offset=off,
-        nxt_idx=nxt_idx, mode=collisional_ionization,
+        root, config, levels, layout, mode=collisional_ionization
     )
-    rec_tables, rec_tails, notes, rec_mode = _build_recombination(root, cfg, lvls, g_arr, ip_ev / _CM_INV_TO_EV,
-                                                layout, mode=recombination_mode,tail_target=tail_target)
-    nonthermal = _build_nonthermal(cfg, layout)
+    recomb_tables, recomb_tails, notes, rec_mode = _build_recombination(
+        root, config, levels, layout, mode=recombination_mode, tail_target=tail_target
+    )
+    nonthermal = _build_nonthermal(config, layout)
 
-    ions = [
+    ion_summaries = [
         el.IonDataSummary(
             stage_name=name,
-            n_levels=len(lvls),
+            n_levels=len(levels),
             n_lines=lines.n_lines,
             n_coll_tabulated=int(collisions.lower_idx.shape[0]),
             n_pi_tabulated=n_pi_tab,
             n_pi_hydrogenic=n_pi_hyd,
             n_pi_missing=n_pi_miss,
-            lowest_missing_pi_ev=low_miss,
+            lowest_missing_pi_ev=lowest_missing_ev,
             pi_source=photoionization,
             recomb_source=rec_mode,
             ci_source=collisional_ionization,
             notes=tuple(notes),
         )
-        if k == res_stage
+        if stage_idx == resolved_stage
         else el.IonDataSummary(stage_name=name, n_levels=1, n_lines=0, notes=("lumped ground",))
-        for k, name in enumerate(layout["stage_names"])
+        for stage_idx, name in enumerate(layout["stage_names"])
     ]
 
-    stage_arr = jnp.asarray(layout["stage_of_state"], dtype=jnp.int32)
-    return el.Element(
+    stage_array = np.array(layout["stage_of_state"], dtype=np.int32)
+    element = el.Element(
         symbol=symbol,
-        atomic_number=cfg["atomic_number"],
-        atomic_mass_amu=cfg["atomic_mass_amu"],
+        atomic_number=config["atomic_number"],
+        atomic_mass_amu=config["atomic_mass_amu"],
         stage_names=layout["stage_names"],
         stage_charges=tuple(range(layout["n_stages"])),
         stage_offsets=tuple(layout["offsets"]),
         state_names=layout["state_names"],
-        stage_of_state=stage_arr,
-        charge_of_state=stage_arr,
-        energy_ev=jnp.asarray(layout["energy_ev"]),
-        ion_energy_ev=jnp.asarray(layout["ips"]),
-        statistical_weight=jnp.asarray(layout["g_arr"]),
+        stage_of_state=stage_array,
+        charge_of_state=stage_array,
+        energy_ev=layout["energy_ev"],
+        ion_energy_ev=np.array(layout["ion_energies_ev"]),
+        statistical_weight=layout["statistical_weight"],
         lines=lines,
         collisions=collisions,
         photoionization=pi_table,
-        recombination_tables=rec_tables,
-        recombination_tails=rec_tails,
+        recombination_tables=recomb_tables,
+        recombination_tails=recomb_tails,
         collisional_ionization=ci_table,
         nonthermal=nonthermal,
-        summary=el.AtomicDataSummary(symbol, cfg.get("dataset_label", cfg["adf04"]), tuple(ions)),
+        summary=el.AtomicDataSummary(
+            symbol, config.get("dataset_label", config["adf04"]), tuple(ion_summaries)
+        ),
     )
+    return jax.tree.map(jnp.asarray, element)
