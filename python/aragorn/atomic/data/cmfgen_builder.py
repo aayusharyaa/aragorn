@@ -10,8 +10,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from aragorn.atomic import cmfgen_reader as cmf
 from aragorn.atomic import element as el
+from aragorn.atomic.data import cmfgen_reader as cmf
 from aragorn.constants import C_LIGHT, EV_TO_ERG, H_PLANCK
 
 _CM_INV_TO_EV = H_PLANCK * C_LIGHT / EV_TO_ERG

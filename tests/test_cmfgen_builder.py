@@ -1,10 +1,10 @@
-"""Unit and optional live-dataset tests for ``aragorn.atomic.cmfgen_builder``."""
+"""Unit and optional live-dataset tests for ``aragorn.atomic.data.cmfgen_builder``."""
 
 from pathlib import Path
 
 import numpy as np
 import pytest
-from aragorn.atomic.cmfgen_builder import load_cmfgen_element, resolve_cmfgen_root
+from aragorn.atomic.data.cmfgen_builder import load_cmfgen_element, resolve_cmfgen_root
 from aragorn.atomic.element import FALLBACK_CMFGEN_OMEGA_F0, FALLBACK_VAN_REGEMORTER
 
 _LOCAL_CMFGEN_ROOT = Path.home() / "Projects" / "carsus-data-cmfgen" / "atomic"

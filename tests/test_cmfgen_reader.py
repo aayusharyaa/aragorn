@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from aragorn.atomic.cmfgen_reader import (
+from aragorn.atomic.data.cmfgen_reader import (
     HydrogenicTables,
     PhotoionizationBlock,
     read_collision_data,

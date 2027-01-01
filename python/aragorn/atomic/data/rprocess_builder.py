@@ -25,8 +25,8 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
-from aragorn.atomic import adas_reader as adas
 from aragorn.atomic import element as el
+from aragorn.atomic.data import adas_reader as adas
 from aragorn.constants import C_LIGHT, EV_TO_ERG, H_PLANCK
 
 _CM_INV_TO_EV = H_PLANCK * C_LIGHT / EV_TO_ERG

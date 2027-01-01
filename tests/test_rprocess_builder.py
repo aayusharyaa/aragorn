@@ -1,14 +1,14 @@
-"""Unit and optional private-data tests for ``aragorn.atomic.rprocess_builder``."""
+"""Unit and optional private-data tests for ``aragorn.atomic.data.rprocess_builder``."""
 
 from pathlib import Path
 
 import numpy as np
 import pytest
+from aragorn.atomic.data.rprocess_builder import load_rprocess_element, rebin_photoionization
 from aragorn.atomic.element import (
     hydrogenic_photoionization,
     lotz_collisional_ionization,
 )
-from aragorn.atomic.rprocess_builder import load_rprocess_element, rebin_photoionization
 from aragorn.constants import C_LIGHT, EV_TO_ERG, H_PLANCK, K_BOLTZ
 
 _PRIVATE_KN_DIR = (

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from aragorn.atomic.adas_reader import (
+from aragorn.atomic.data.adas_reader import (
     config_parity,
     parse_config_shells,
     read_adas_recomb,
